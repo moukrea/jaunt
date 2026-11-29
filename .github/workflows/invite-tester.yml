@@ -5,8 +5,11 @@ name: Invite a tester
 # lift-room lifts a suspension a reassign could not lift on the room), forget one room of an invite (forget), or read the relay's live admin
 # state (status: quota.status, flags.get, certs.quota), a room's or an invite's connection log (connlog)
 # or an invite's account budgets (account); both read-only; or the relay's spend switch (spend-status, spend-observe, spend-active,
-# spend-lift, spend-on: the HTTP status, the mode and the switch in clear, the usage and the dollars encrypted). Job logs, summaries and artifacts are public,
-# so the script prints no key and no tester name: create, list, rekey, revoke, suspend, lift, lift-room, reassign, forget, status, connlog, account and exemptions are
+# spend-lift, spend-on: the HTTP status, the mode and the switch in clear, the usage and the dollars encrypted), or a feature flag (flags-set: off
+# everywhere at once, its targets cleared too unless `targets` says keep, or on for everyone only with `everyone`; flags-for: the flag's targets, a room
+# by the first 8 characters of its id, which the job finds among the whole ids of OWNER_ROOMS and the rooms already in a flag's list, never an invite's
+# rooms; both read the store back, the targets encrypted). Job logs, summaries and artifacts are public,
+# so the script prints no key and no tester name: create, list, rekey, revoke, suspend, lift, lift-room, reassign, forget, status, connlog, account, exemptions and flags-* are
 # encrypted with age to the repository variable OWNER_PUBLIC_KEY (an age or SSH public key) and refused without it (revoke, suspend and lift
 # print the invite id and counts in clear); exempt (the early-access exemption) prints ids only. Each of those is also kept, encrypted, as the
 # one-day artifact relay-status (gh run download). The inputs are read from the event file by the script, never interpolated into a command.
@@ -14,9 +17,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: 'create, list, rekey, revoke, suspend, lift, lift-room, status, connlog, account, reassign, forget, exemptions, exempt, or the spend switch: spend-status, spend-observe, spend-active, spend-lift, spend-on'
+        description: 'create, list, rekey, revoke, suspend, lift, lift-room, status, connlog, account, reassign, forget, exemptions, exempt, the spend switch: spend-status, spend-observe, spend-active, spend-lift, spend-on, or a feature flag: flags-set, flags-for'
         type: choice
-        options: [list, create, rekey, revoke, suspend, lift, lift-room, status, connlog, account, reassign, forget, exemptions, exempt, spend-status, spend-observe, spend-active, spend-lift, spend-on]
+        options: [list, create, rekey, revoke, suspend, lift, lift-room, status, connlog, account, reassign, forget, exemptions, exempt, spend-status, spend-observe, spend-active, spend-lift, spend-on, flags-set, flags-for]
         default: list
       name:
         description: "create: the tester's name (not printed; still run metadata, so a first name or a pseudonym)"
@@ -62,6 +65,22 @@ on:
         description: 'spend-lift: GB-s of Durable Objects duration at which the switch cuts again (empty: the relay computes it)'
         required: false
         default: ''
+      flag:
+        description: 'flags-set, flags-for: the flag, a name of relay/flags.mjs FLAGS (status lists them)'
+        required: false
+        default: ''
+      state:
+        description: 'flags-set: off (the remote off-switch: off for everyone and its targets cleared, unless targets says keep) or on (on for everyone: needs everyone below)'
+        required: false
+        default: ''
+      everyone:
+        description: 'flags-set with state on: type everyone here (a flag on for everyone is a release decision); ignored otherwise'
+        required: false
+        default: ''
+      targets:
+        description: "flags-for: the flag's whole list, replacing it, separated by spaces: owner, invite:inv-..., room:<the FIRST 8 characters of a room id of OWNER_ROOMS, never the whole id: inputs are public>; none clears it; 16 at most. flags-set with state off: empty or none clears its targets too, keep leaves them on"
+        required: false
+        default: ''
 permissions: {}
 # No Actions cache, neither restored nor saved (cache-mode, enforced by GitHub's cache service): a release, or a workflow
 # holding more than the source read key, never takes files another run saved (scripts/check_public_ops.py).
@@ -91,7 +110,7 @@ jobs:
           python-version: '3.13'
       - name: Install age
         run: curl -fsSL -o "$RUNNER_TEMP/age.tgz" https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-linux-amd64.tar.gz && echo "7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50  $RUNNER_TEMP/age.tgz" | sha256sum -c - && tar -xzf "$RUNNER_TEMP/age.tgz" -C "$RUNNER_TEMP" && sudo install -m 0755 "$RUNNER_TEMP/age/age" /usr/local/bin/age
-      - name: Create, list, rekey, revoke, suspend, lift, status, connlog, account, reassign, forget, exemptions, exempt or spend-*
+      - name: Create, list, rekey, revoke, suspend, lift, status, connlog, account, reassign, forget, exemptions, exempt, spend-* or flags-*
         env:
           JAUNT_RELAY_ADMIN_KEY: ${{ secrets.RELAY_ADMIN_KEY }}
           JAUNT_RELAY_URL: ${{ vars.JAUNT_RELAY_URL }}
@@ -100,6 +119,7 @@ jobs:
           JAUNT_RELAY_OWNER_ADMIN_KEY: ${{ secrets.RELAY_OWNER_ADMIN_KEY }}
           # revoke and suspend, optional: the owner's own machines (room ids or their first 8 characters), which they refuse to cut. Not set,
           # the run says so in its log and summary (naming nothing) and goes on: the list of machines by name is then the only guard.
+          # flags-for: a target's first 8 characters are found only among its whole room ids and the rooms already in a flag's list; not set, refused.
           JAUNT_OWNER_ROOMS: ${{ secrets.OWNER_ROOMS }}
           # every action but exempt: where the script writes its age-encrypted answer, for the artifact below.
           JAUNT_STATUS_FILE: ${{ runner.temp }}/relay-status/relay-status.age
