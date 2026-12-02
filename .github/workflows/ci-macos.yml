@@ -110,6 +110,29 @@ jobs:
       - run: pip install -e . -r requirements-dev.txt
       - run: npm ci
       - run: npm run prepare-web
+      # A changed test may build Rust (the flake gate prepares what a suite builds, scripts/flake_gate.py PREPARE): the shared crates first.
+      - name: The shared crates (nebul-src), then its key forgotten
+        shell: bash
+        env:
+          NEBUL_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
+        run: |
+          set -euo pipefail
+          locks=()
+          for lock in Cargo.lock app/Cargo.lock; do
+            if [ -f "$lock" ] && grep -q '^source = "git+https://github.com/moukrea/nebul-src' "$lock"; then locks+=("$lock"); fi
+          done
+          [ ${#locks[@]} -gt 0 ] || { echo 'This source holds its crates: nothing to fetch'; exit 0; }
+          [ -n "$NEBUL_KEY" ] || { echo '::error::NEBUL_SRC_READ_KEY is missing (a read-only deploy key of moukrea/nebul-src)'; exit 1; }
+          env -u RUSTUP_TOOLCHAIN cargo --version > /dev/null || { echo '::error::No default Rust toolchain on this runner: the fetch runs cargo before the job installs its own'; exit 1; }
+          tmp=$RUNNER_TEMP; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$tmp"); fi
+          key="$tmp/nebul_src"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$NEBUL_KEY" > "$key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$tmp/known_hosts"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
       - name: Repeat the changed tests under load
         env:
           TESTS: ${{ needs.plan.outputs.flake_tests }}
@@ -157,6 +180,28 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_READ_KEY }}
           ref: ${{ inputs.sha }}
           persist-credentials: false
+      - name: The shared crates (nebul-src), then its key forgotten
+        shell: bash
+        env:
+          NEBUL_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
+        run: |
+          set -euo pipefail
+          locks=()
+          for lock in Cargo.lock app/Cargo.lock; do
+            if [ -f "$lock" ] && grep -q '^source = "git+https://github.com/moukrea/nebul-src' "$lock"; then locks+=("$lock"); fi
+          done
+          [ ${#locks[@]} -gt 0 ] || { echo 'This source holds its crates: nothing to fetch'; exit 0; }
+          [ -n "$NEBUL_KEY" ] || { echo '::error::NEBUL_SRC_READ_KEY is missing (a read-only deploy key of moukrea/nebul-src)'; exit 1; }
+          env -u RUSTUP_TOOLCHAIN cargo --version > /dev/null || { echo '::error::No default Rust toolchain on this runner: the fetch runs cargo before the job installs its own'; exit 1; }
+          tmp=$RUNNER_TEMP; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$tmp"); fi
+          key="$tmp/nebul_src"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$NEBUL_KEY" > "$key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$tmp/known_hosts"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
       - id: crate
         shell: bash
         run: if [ -f agent/desktop/ci.sh ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo "No desktop agent in this commit"; fi
@@ -196,6 +241,28 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_READ_KEY }}
           ref: ${{ inputs.sha }}
           persist-credentials: false
+      - name: The shared crates (nebul-src), then its key forgotten
+        shell: bash
+        env:
+          NEBUL_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
+        run: |
+          set -euo pipefail
+          locks=()
+          for lock in Cargo.lock app/Cargo.lock; do
+            if [ -f "$lock" ] && grep -q '^source = "git+https://github.com/moukrea/nebul-src' "$lock"; then locks+=("$lock"); fi
+          done
+          [ ${#locks[@]} -gt 0 ] || { echo 'This source holds its crates: nothing to fetch'; exit 0; }
+          [ -n "$NEBUL_KEY" ] || { echo '::error::NEBUL_SRC_READ_KEY is missing (a read-only deploy key of moukrea/nebul-src)'; exit 1; }
+          env -u RUSTUP_TOOLCHAIN cargo --version > /dev/null || { echo '::error::No default Rust toolchain on this runner: the fetch runs cargo before the job installs its own'; exit 1; }
+          tmp=$RUNNER_TEMP; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$tmp"); fi
+          key="$tmp/nebul_src"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$NEBUL_KEY" > "$key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$tmp/known_hosts"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
       - id: crate
         run: if [ -f app/Cargo.toml ] && [ -f tests/app_selftest_e2e.py ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'Not in this source'; fi
       - if: steps.crate.outputs.present == 'true'
@@ -221,7 +288,7 @@ jobs:
         run: npm run prepare-web
       - if: steps.crate.outputs.present == 'true'
         working-directory: app
-        run: cargo build --locked
+        run: cargo build --locked --message-format short
       # The driverless self-test first: it needs no DevTools port, so it says whether the app starts at all.
       - if: steps.crate.outputs.present == 'true'
         run: if [ -f tests/app_selftest_e2e.py ]; then python tests/app_selftest_e2e.py; else echo 'Not in this source'; fi
@@ -273,6 +340,28 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_READ_KEY }}
           ref: ${{ inputs.sha }}
           persist-credentials: false
+      - name: The shared crates (nebul-src), then its key forgotten
+        shell: bash
+        env:
+          NEBUL_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
+        run: |
+          set -euo pipefail
+          locks=()
+          for lock in Cargo.lock app/Cargo.lock; do
+            if [ -f "$lock" ] && grep -q '^source = "git+https://github.com/moukrea/nebul-src' "$lock"; then locks+=("$lock"); fi
+          done
+          [ ${#locks[@]} -gt 0 ] || { echo 'This source holds its crates: nothing to fetch'; exit 0; }
+          [ -n "$NEBUL_KEY" ] || { echo '::error::NEBUL_SRC_READ_KEY is missing (a read-only deploy key of moukrea/nebul-src)'; exit 1; }
+          env -u RUSTUP_TOOLCHAIN cargo --version > /dev/null || { echo '::error::No default Rust toolchain on this runner: the fetch runs cargo before the job installs its own'; exit 1; }
+          tmp=$RUNNER_TEMP; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$tmp"); fi
+          key="$tmp/nebul_src"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$NEBUL_KEY" > "$key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$tmp/known_hosts"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
       - id: crate
         run: if [ -f app/nsis-hooks.nsh ] && [ -f scripts/check_app_package.mjs ] && [ -f scripts/desktop_assets.py ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No packaging in this source'; fi
       - if: steps.crate.outputs.present == 'true'

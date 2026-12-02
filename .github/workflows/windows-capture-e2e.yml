@@ -1,4 +1,5 @@
-# The Windows screen capture of the engine (crates/nebul-capture/src/windows.rs) on real Windows runners, with a window that repaints:
+# The Windows screen capture of the engine (crates/nebul-capture/src/windows.rs, in nebul-src at the commit the source's Cargo.toml
+# pins, or in the source before the shared crates moved out) on real Windows runners, with a window that repaints:
 # `wgc_delivers_pictures` (Windows.Graphics.Capture itself, not the DXGI fallback) and `dxgi_delivers_pictures` (Desktop Duplication),
 # both `#[ignore]` (a capture needs a desktop whose screen changes; crates/ci.sh's parallel cargo test never runs them). windows-2022 is
 # build 20348, whose Graphics Capture session has no MinUpdateInterval (it exists from 26100, which windows-2025 is): the capture must
@@ -55,10 +56,49 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_READ_KEY }}
           ref: ${{ inputs.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: The shared crates (nebul-src), then its key forgotten
+        shell: bash
+        env:
+          NEBUL_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
+        run: |
+          set -euo pipefail
+          locks=()
+          for lock in Cargo.lock app/Cargo.lock; do
+            if [ -f "$lock" ] && grep -q '^source = "git+https://github.com/moukrea/nebul-src' "$lock"; then locks+=("$lock"); fi
+          done
+          [ ${#locks[@]} -gt 0 ] || { echo 'This source holds its crates: nothing to fetch'; exit 0; }
+          [ -n "$NEBUL_KEY" ] || { echo '::error::NEBUL_SRC_READ_KEY is missing (a read-only deploy key of moukrea/nebul-src)'; exit 1; }
+          env -u RUSTUP_TOOLCHAIN cargo --version > /dev/null || { echo '::error::No default Rust toolchain on this runner: the fetch runs cargo before the job installs its own'; exit 1; }
+          tmp=$RUNNER_TEMP; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$tmp"); fi
+          key="$tmp/nebul_src"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$NEBUL_KEY" > "$key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$tmp/known_hosts"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+      # Where the tests are: crates/nebul-capture of this source (before the shared crates moved out), else nebul-src at the commit
+      # this source's Cargo.toml pins, extracted by scripts/nebul_pin.py into target/nebul-src/src (a workspace of its own, with its
+      # lock). A source that pins nebul-src and whose pinned tree has no such test fails here: it never passes having tested nothing.
       - id: test
-        run: if grep -q 'fn wgc_delivers_pictures' crates/nebul-capture/src/windows.rs 2> /dev/null; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No capture e2e test in this source'; fi
-      - if: steps.test.outputs.present == 'true'
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        run: |
+          if grep -q 'fn wgc_delivers_pictures' crates/nebul-capture/src/windows.rs 2> /dev/null; then
+            echo dir=. >> "$GITHUB_OUTPUT"
+          elif [ -f scripts/nebul_pin.py ]; then
+            python scripts/nebul_pin.py extract > /dev/null
+            grep -q 'fn wgc_delivers_pictures' target/nebul-src/src/crates/nebul-capture/src/windows.rs || { echo '::error::nebul-src at the pinned commit has no wgc_delivers_pictures in crates/nebul-capture/src/windows.rs'; exit 1; }
+            echo dir=target/nebul-src/src >> "$GITHUB_OUTPUT"
+          else
+            echo present=false >> "$GITHUB_OUTPUT"
+            echo 'No capture e2e test in this source'
+            exit 0
+          fi
+          echo present=true >> "$GITHUB_OUTPUT"
       - name: The runner, in fixed words
         if: steps.test.outputs.present == 'true'
         shell: pwsh
@@ -71,11 +111,13 @@ jobs:
       - name: The tests build
         if: steps.test.outputs.present == 'true'
         timeout-minutes: 25
-        run: cargo test --locked --release -p nebul-capture --no-run
+        working-directory: ${{ steps.test.outputs.dir }}
+        run: cargo test --locked --release --message-format short -p nebul-capture --no-run
       - name: A window that repaints, then the capture tests, then the window closed
         if: steps.test.outputs.present == 'true'
         timeout-minutes: 10
         shell: pwsh
+        working-directory: ${{ steps.test.outputs.dir }}
         run: |
           $ErrorActionPreference = 'Stop'
           $form = Join-Path $env:RUNNER_TEMP 'repaint.ps1'
@@ -106,7 +148,7 @@ jobs:
             }
             'windows-capture-e2e: the repainting window is open'
             # Both tests, one after the other (one screen): Windows.Graphics.Capture itself, then DXGI.
-            cargo test --locked --release -p nebul-capture -- --ignored --nocapture --test-threads=1 _delivers_pictures
+            cargo test --locked --release --message-format short -p nebul-capture -- --ignored --nocapture --test-threads=1 _delivers_pictures
             if ($LASTEXITCODE -ne 0) { "windows-capture-e2e: the capture tests failed ($LASTEXITCODE)"; exit 1 }
           } finally {
             if (-not $window.HasExited) { $window.Kill() }

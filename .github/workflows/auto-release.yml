@@ -148,6 +148,7 @@ jobs:
       hotfix: ${{ needs.prepare.outputs.hotfix == 'true' }}
     secrets:
       SOURCE_READ_KEY: ${{ secrets.SOURCE_READ_KEY }}
+      NEBUL_SRC_READ_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
   desktop:
     needs: prepare
     if: needs.prepare.outputs.desktop == 'true'
@@ -160,6 +161,7 @@ jobs:
       control: ${{ needs.prepare.outputs.control }}
     secrets:
       SOURCE_READ_KEY: ${{ secrets.SOURCE_READ_KEY }}
+      NEBUL_SRC_READ_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
   android:
     needs: prepare
     if: needs.prepare.outputs.android == 'true'
@@ -171,7 +173,7 @@ jobs:
       tag: ${{ needs.prepare.outputs.android_tag }}
       control: ${{ needs.prepare.outputs.control }}
     # Its build reads an environment's secrets (Android signing / Cloudflare), which GitHub hands to a
-    # called workflow only through inherit; the repository-level secrets inherited are SOURCE_READ_KEY.
+    # called workflow only through inherit; the repository-level secrets inherited are the read keys, SOURCE_READ_KEY and NEBUL_SRC_READ_KEY.
     secrets: inherit
   relay:
     needs: prepare
@@ -183,7 +185,7 @@ jobs:
       ref: ${{ needs.prepare.outputs.sha }}
       control: ${{ needs.prepare.outputs.control }}
     # Its build reads an environment's secrets (Android signing / Cloudflare), which GitHub hands to a
-    # called workflow only through inherit; the repository-level secrets inherited are SOURCE_READ_KEY.
+    # called workflow only through inherit; the repository-level secrets inherited are the read keys, SOURCE_READ_KEY and NEBUL_SRC_READ_KEY.
     secrets: inherit
   # No job starts the macOS builds (release-macos.yml) for now (owner, 2026-11-27, jaunt-0560: nothing of jaunt is offered for macOS
   # yet); they run by hand only and no release waits for them. Bringing them back is docs/DEPLOYMENT.md "macOS is not required".
@@ -224,7 +226,7 @@ jobs:
       desktop_tag: ${{ needs.prepare.outputs.desktop_tag }}
       android_tag: ${{ needs.prepare.outputs.android_tag }}
       control: ${{ needs.prepare.outputs.control }}
-    # Like every called workflow with an environment job: inherit (only SOURCE_READ_KEY is repository-level).
+    # Like every called workflow with an environment job: inherit (only the read keys, SOURCE_READ_KEY and NEBUL_SRC_READ_KEY, are repository-level).
     secrets: inherit
   receipt:
     needs: [prepare, host, desktop, android, relay, promote, pages]

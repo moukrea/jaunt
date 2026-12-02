@@ -1,4 +1,5 @@
-# A virtual Xbox 360 pad through ViGEmBus, on its own: nebul-pads (crates/nebul-pads/src/vigem.rs) with the real operating system. This
+# A virtual Xbox 360 pad through ViGEmBus, on its own: nebul-pads (crates/nebul-pads/src/vigem.rs, in nebul-src at the commit the
+# source's Cargo.toml pins, or in the source before the shared crates moved out) with the real operating system. This
 # job installs ViGEmBus 1.22.0 (Nefarius's last release, its installer pinned by SHA-256 and by its Authenticode signer, which
 # Windows must find Valid) on the runner, then one test,
 # crates/nebul-pads/tests/vigem_windows.rs, plugs a pad through nebul-pads, checks that XInput sees it in a new slot with A pressed, lets go of A
@@ -50,10 +51,49 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_READ_KEY }}
           ref: ${{ inputs.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: The shared crates (nebul-src), then its key forgotten
+        shell: bash
+        env:
+          NEBUL_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
+        run: |
+          set -euo pipefail
+          locks=()
+          for lock in Cargo.lock app/Cargo.lock; do
+            if [ -f "$lock" ] && grep -q '^source = "git+https://github.com/moukrea/nebul-src' "$lock"; then locks+=("$lock"); fi
+          done
+          [ ${#locks[@]} -gt 0 ] || { echo 'This source holds its crates: nothing to fetch'; exit 0; }
+          [ -n "$NEBUL_KEY" ] || { echo '::error::NEBUL_SRC_READ_KEY is missing (a read-only deploy key of moukrea/nebul-src)'; exit 1; }
+          env -u RUSTUP_TOOLCHAIN cargo --version > /dev/null || { echo '::error::No default Rust toolchain on this runner: the fetch runs cargo before the job installs its own'; exit 1; }
+          tmp=$RUNNER_TEMP; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$tmp"); fi
+          key="$tmp/nebul_src"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$NEBUL_KEY" > "$key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$tmp/known_hosts"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+      # Where the test is: crates/nebul-pads of this source (before the shared crates moved out), else nebul-src at the commit this
+      # source's Cargo.toml pins, extracted by scripts/nebul_pin.py into target/nebul-src/src (a workspace of its own, with its lock).
+      # A source that pins nebul-src and whose pinned tree has no test fails here: it never passes having tested nothing.
       - id: test
-        run: if [ -f crates/nebul-pads/tests/vigem_windows.rs ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No ViGEmBus test in this source'; fi
-      - if: steps.test.outputs.present == 'true'
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        run: |
+          if [ -f crates/nebul-pads/tests/vigem_windows.rs ]; then
+            echo dir=. >> "$GITHUB_OUTPUT"
+          elif [ -f scripts/nebul_pin.py ]; then
+            python scripts/nebul_pin.py extract > /dev/null
+            [ -f target/nebul-src/src/crates/nebul-pads/tests/vigem_windows.rs ] || { echo '::error::nebul-src at the pinned commit has no crates/nebul-pads/tests/vigem_windows.rs'; exit 1; }
+            echo dir=target/nebul-src/src >> "$GITHUB_OUTPUT"
+          else
+            echo present=false >> "$GITHUB_OUTPUT"
+            echo 'No ViGEmBus test in this source'
+            exit 0
+          fi
+          echo present=true >> "$GITHUB_OUTPUT"
       # Its Authenticode signature too, before it runs: Windows must find it Valid, signed by the certificate read from
       # this very file on 17 Nov 2026 (its PKCS#7 blob, on Linux): Nefarius Software Solutions e.U., issued by DigiCert
       # Trusted G4 Code Signing RSA4096 SHA384 2021 CA1, valid 2023-03-13 to 2025-02-16, SHA-1 thumbprint
@@ -85,4 +125,5 @@ jobs:
           if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit 1 }
       - name: A pad plugged through nebul-pads, seen and pressed in XInput, unplugged
         if: steps.test.outputs.present == 'true'
-        run: cargo test --locked -p nebul-pads --test vigem_windows -- --ignored --nocapture
+        working-directory: ${{ steps.test.outputs.dir }}
+        run: cargo test --locked --message-format short -p nebul-pads --test vigem_windows -- --ignored --nocapture

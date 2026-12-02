@@ -140,6 +140,7 @@ jobs:
       tests_proven: ${{ needs.prepare.outputs.proven_host == 'true' }}
     secrets:
       SOURCE_READ_KEY: ${{ secrets.SOURCE_READ_KEY }}
+      NEBUL_SRC_READ_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
   desktop:
     needs: prepare
     if: needs.prepare.outputs.desktop == 'true'
@@ -152,6 +153,7 @@ jobs:
       control: ${{ needs.prepare.outputs.control }}
     secrets:
       SOURCE_READ_KEY: ${{ secrets.SOURCE_READ_KEY }}
+      NEBUL_SRC_READ_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
   android:
     needs: prepare
     if: needs.prepare.outputs.android == 'true'
@@ -164,7 +166,7 @@ jobs:
       control: ${{ needs.prepare.outputs.control }}
       tests_proven: ${{ needs.prepare.outputs.proven_android == 'true' }}
     # Its build reads the release environment's signing secrets, which GitHub hands to a called
-    # workflow only through inherit (the repository-level secret inherited is SOURCE_READ_KEY).
+    # workflow only through inherit (the repository-level secrets inherited are the read keys, SOURCE_READ_KEY and NEBUL_SRC_READ_KEY).
     secrets: inherit
   record:
     needs: [prepare, host, desktop, android]

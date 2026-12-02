@@ -62,3 +62,4 @@ jobs:
       node-version: '22'
     secrets:
       PRODUCT_SOURCE_KEY: ${{ secrets.SOURCE_READ_KEY }}
+      NEBUL_SRC_READ_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
