@@ -1028,8 +1028,50 @@ jobs:
           else
             echo 'No Rust programs in this source'
           fi
-      - run: python tests/windows_install_e2e.py
+      # tests/windows_install_e2e.py one stage per step (`--stage`, its STAGES): a runner lost in the middle of the script keeps no log at all
+      # (CI 46850136603, 47226887070: "The hosted runner lost communication with the server", the log API answers "log not found"), but the
+      # job's list of steps survives it, and the step that started and never ended names the stage (jaunt-0886). Each stage bounds itself
+      # at 11 minutes (its watchdog prints the machine, then ends it) inside its step's 15. A source from before `--stage` runs the whole
+      # script in the first step, within its 45 minutes as before, and the other steps say so.
+      - name: windows_install_e2e, the TLS roots
         timeout-minutes: 45
+        shell: bash
+        run: if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage tls; else python tests/windows_install_e2e.py; fi
+      - name: windows_install_e2e, the Python host
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage python; else echo 'A source before --stage: the first step ran the whole script'; fi
+      - name: windows_install_e2e, the Python host stays without Experimental
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage stays; else echo 'A source before --stage: the first step ran the whole script'; fi
+      - name: windows_install_e2e, the Rust install
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage rust; else echo 'A source before --stage: the first step ran the whole script'; fi
+      - name: windows_install_e2e, the runtime switch
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage switch; else echo 'A source before --stage: the first step ran the whole script'; fi
+      - name: windows_install_e2e, the Canary move
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage canary; else echo 'A source before --stage: the first step ran the whole script'; fi
+      - name: windows_install_e2e, the runtime update
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage update; else echo 'A source before --stage: the first step ran the whole script'; fi
+      - name: windows_install_e2e, the return to Canary
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage return; else echo 'A source before --stage: the first step ran the whole script'; fi
   # The Rust host's crates (crates/, docs/RUST_HOST.md): the pin of the shared crates (moukrea/nebul-src), format, clippy with warnings
   # denied, and the tests, by the source's own crates/ci.sh (so that the steps change with the source, as the desktop agent's do), then
   # the shared crates' own checks at their pinned commit (their ci.sh, a second build of its own). A Rust release of its own, as the
