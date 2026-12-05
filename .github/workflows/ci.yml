@@ -206,9 +206,10 @@ jobs:
   # prefix jaunt-downloads-main-: nothing saved before this job existed is ever restored), fetches what is missing, every file
   # checked against main's pins (a mismatch is deleted), saves on a miss, and hands the directory to the jobs as a one-day artifact.
   # They check every file against their own commit's pins before use and download what is missing or differs: a fetch that fails
-  # here fails no run. The Android app's Gradle dependencies (pinned by android/gradle/verification-metadata.xml, about 740 files that
-  # Maven Central answered 429 Too Many Requests for: CI 44832856126, 45485770937) are a Maven repository in maven/, handed on as
-  # their own artifact (jaunt-maven) to the job that builds that app, not to every job.
+  # here fails no run. The Android apps' Gradle dependencies (pinned by android/gradle/verification-metadata.xml for the Java app and
+  # app/android/gen/android/gradle/verification-metadata.xml for the app on Tauri, buildSrc included; Maven Central answered 429 Too
+  # Many Requests for them: CI 44832856126, 45485770937, 47485563541) are one Maven repository in maven/, handed on as their own
+  # artifact (jaunt-maven) to the jobs that build those apps (android-build, android-emulator), not to every job.
   downloads:
     needs: guard
     runs-on: ubuntu-latest
@@ -228,15 +229,20 @@ jobs:
             scripts/desktop_assets.py
             desktop/bridge.json
             android/gradle/verification-metadata.xml
+            app/android/gen/android/gradle/verification-metadata.xml
           sparse-checkout-cone-mode: false
       - id: restore
         uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ${{ runner.temp }}/jaunt-downloads
-          key: jaunt-downloads-main-${{ hashFiles('scripts/ci_downloads.py', 'desktop/bridge.json', 'android/gradle/verification-metadata.xml') }}
+          key: jaunt-downloads-main-${{ hashFiles('scripts/ci_downloads.py', 'desktop/bridge.json', 'android/gradle/verification-metadata.xml', 'app/android/gen/android/gradle/verification-metadata.xml') }}
       - id: fetch
-        name: Every pinned download, the bridge's package for the Windows jobs and the Android app's Gradle dependencies, checked against source main's pins
+        name: Every pinned download, the bridge's package for the Windows jobs and the Android apps' Gradle dependencies, checked against source main's pins
         continue-on-error: true   # plumbing: a failed fetch fails no run (each job checks its files against its own pins and downloads what is missing)
+        # A slow server on a cache miss (about 1100 Gradle files beside the other pins) ends this step, never the job: the jobs behind
+        # it download what the artifact lacks. A timeout or a refusal (429) leaves the fetch incomplete, so nothing is saved and the
+        # next run misses and fetches again.
+        timeout-minutes: 10
         run: |
           if [ -f scripts/ci_downloads.py ]; then
             python3 scripts/ci_downloads.py fetch-all "$RUNNER_TEMP/jaunt-downloads"
@@ -248,7 +254,7 @@ jobs:
         uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: ${{ runner.temp }}/jaunt-downloads
-          key: jaunt-downloads-main-${{ hashFiles('scripts/ci_downloads.py', 'desktop/bridge.json', 'android/gradle/verification-metadata.xml') }}
+          key: jaunt-downloads-main-${{ hashFiles('scripts/ci_downloads.py', 'desktop/bridge.json', 'android/gradle/verification-metadata.xml', 'app/android/gen/android/gradle/verification-metadata.xml') }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: jaunt-downloads
@@ -559,9 +565,10 @@ jobs:
   # Tauri") builds it with the Tauri CLI (from the same script): its release APK is checked as the release checks it
   # (scripts/check_android_apk.py: Tauri's and the native link's libraries per ABI, package, SDK levels, no debugging,
   # backup or cleartext, the explicit version), then the unit tests, lint and the instrumentation build run in Gradle.
-  # A source from before builds the Java app (android/) with Gradle alone.
+  # A source from before builds the Java app (android/) with Gradle alone. Gradle's dependencies come from the downloads job
+  # (jaunt-maven), checked against this commit's pins of the project the job builds.
   android-build:
-    needs: [guard, plan]
+    needs: [guard, plan, downloads]
     if: needs.plan.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -611,6 +618,27 @@ jobs:
         run: if [ -f android/ci_native.sh ]; then bash android/ci_native.sh; else echo 'No native link in this source'; fi
       # The bundled web configuration names no relay: devices get it from a host's pairing code.
       - run: npm ci && npm run prepare-web
+      # The app's Gradle dependencies (buildSrc's plugins and the build's) from this run's `downloads` job, as an artifact, rather
+      # than from Maven Central and the Gradle Plugin Portal while the job runs (429 Too Many Requests: CI 47485563541, buildSrc's
+      # kotlin-dsl). Never a cache restore in a job that runs the commit under test. The script checks every file against this
+      # commit's pins of the project the job builds (the app on Tauri's app/android/gen/android/gradle/verification-metadata.xml, or
+      # android/'s) and points Gradle at the components it holds whole (an init script); Gradle downloads the rest as before and
+      # checks every file against the same pins. A source whose script knows only the Java app's pins builds as it did.
+      - if: hashFiles('scripts/ci_downloads.py') != ''
+        continue-on-error: true   # plumbing: Gradle downloads what the artifact lacks
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: jaunt-maven
+          path: ${{ runner.temp }}/jaunt-downloads/maven
+      - name: The app's pinned Gradle dependencies from the downloads job (checked by SHA-256)
+        continue-on-error: true   # plumbing: without its init script Gradle downloads everything, as before
+        run: |
+          if [ -f app/android/tauri.conf.json ]; then project=app/android/gen/android; else project=android; fi
+          if [ -f scripts/ci_downloads.py ] && grep -q GRADLE_PROJECTS scripts/ci_downloads.py; then
+            python3 scripts/ci_downloads.py gradle-repo "$RUNNER_TEMP/jaunt-downloads/maven" "$project"
+          else
+            echo 'Not in this source'
+          fi
       - name: Unit tests, lint, release (unsigned) and debug builds
         run: |
           set -euo pipefail
@@ -640,6 +668,18 @@ jobs:
               unzip -l "$apk" | grep " lib/$abi/libjaunt_link.so" >/dev/null || { echo "::error::no libjaunt_link.so for $abi in the release APK"; exit 1; }
             done
           fi
+      # Report only: what Gradle fetched from its repositories (Maven Central, Google's, the plugin portal) rather than took from the
+      # pinned repository, which it reads in place and never copies into its cache. A component listed here was not whole in the
+      # downloads job's artifact.
+      - name: The Gradle dependencies taken from the network, not from the pinned repository
+        if: ${{ !cancelled() }}
+        continue-on-error: true   # a report: nothing waits for it
+        run: |
+          cache="$HOME/.gradle/caches/modules-2/files-2.1"
+          found=$(find "$cache" -mindepth 3 -maxdepth 3 -type d 2>/dev/null | sed "s|^$cache/||" | sort)
+          if [ -z "$found" ]; then echo 'Gradle downloaded no dependency'; exit 0; fi
+          echo "Gradle downloaded $(printf '%s\n' "$found" | wc -l) components (group/module/version):"
+          printf '%s\n' "$found"
   # The Android app on an emulator (x86_64, AOSP image, KVM): a file picked in Android's document picker reaches an isolated
   # host byte for byte, also when its original is gone before the page reads it (d044, PickedFiles.java;
   # tests/android_pick_upload_e2e.py). The Java debug build, the one with an x86_64 native link.
