@@ -223,6 +223,17 @@ jobs:
         run: |
           if [ -f scripts/ci_downloads.py ]; then python scripts/ci_downloads.py tauri-cli "$RUNNER_TEMP/jaunt-tauri-cli" "$TAURI_CLI_VERSION" || true; fi
           if [ "$(cargo tauri --version 2>/dev/null)" != "tauri-cli $TAURI_CLI_VERSION" ]; then cargo install tauri-cli --version "$TAURI_CLI_VERSION" --locked; fi
+      # The NSIS installer's toolchain (NSIS, its Tauri plugin, the WebView2 bootstrapper), laid out where Tauri's bundler looks for it
+      # (scripts/ci_downloads.py tauri-tools, as ci.yml's app-package job does), so that the bundle downloads nothing: its own download
+      # of NSIS, with no retry, failed Automatic release 47653645426 (os error 10054, 2026-12-06). No other run's files here (cache-mode:
+      # none): the pinned addresses, each file checked against its SHA-256, a failure on the way tried again. Should that still fail,
+      # the bundler downloads as it did, checked by its own SHA-1s. A source without the command: as it did.
+      - name: The NSIS toolchain from pinned files
+        if: runner.os == 'Windows'
+        run: |
+          if [ -f scripts/ci_downloads.py ] && grep -q "'tauri-tools'" scripts/ci_downloads.py; then
+            python scripts/ci_downloads.py tauri-tools "$RUNNER_TEMP/jaunt-downloads" || echo '::warning::The pinned NSIS toolchain could not be laid out: the bundler downloads it'
+          else echo 'Not in this source'; fi
       # The same commands as ci.yml's app-package job, which builds and checks the packages before a release does. Linux: the
       # executable is built with its real version, then bundled with + for the - of a pre-release (the rpm bundler refuses a -, the
       # CLI's config takes semver only); the staging writes ~ instead (scripts/desktop_assets.py), as the Electron app's packages

@@ -68,6 +68,15 @@ jobs:
           cargo tauri build --ci --bundles app
           mkdir -p "$RUNNER_TEMP/out"
           ditto -c -k --keepParent target/release/bundle/macos/jaunt.app "$RUNNER_TEMP/out/jaunt.zip"
+      # The NSIS toolchain from pinned files, laid out where Tauri's bundler looks for it (scripts/ci_downloads.py tauri-tools, as
+      # ci.yml's app-package and desktop.yml's app jobs do): the bundle downloads nothing (jaunt-0969). A source without the command
+      # lets the bundler download it, as it did.
+      - name: The NSIS toolchain from pinned files
+        if: runner.os == 'Windows'
+        run: |
+          if [ -f scripts/ci_downloads.py ] && grep -q "'tauri-tools'" scripts/ci_downloads.py; then
+            python scripts/ci_downloads.py tauri-tools "$RUNNER_TEMP/jaunt-downloads"
+          else echo 'Not in this source'; fi
       - name: Build (Windows NSIS, with and without the install folder hook)
         if: runner.os == 'Windows'
         working-directory: spikes/tauri-smoke

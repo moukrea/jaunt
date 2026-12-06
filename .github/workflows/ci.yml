@@ -669,12 +669,19 @@ jobs:
             done
           fi
       # Report only: what Gradle fetched from its repositories (Maven Central, Google's, the plugin portal) rather than took from the
-      # pinned repository, which it reads in place and never copies into its cache. A component listed here was not whole in the
-      # downloads job's artifact.
+      # pinned repository, which it reads in place: its cache holds what it downloaded, and, from the pinned repository, only the
+      # variant files a module metadata names otherwise than their url (Gradle copies those under that name; the script tells them
+      # apart, CI 47513814481's ten Kotlin multiplatform « -android » variants). A component listed here was not whole in the
+      # downloads job's artifact. A source whose script cannot tell them apart lists the cache as it is.
       - name: The Gradle dependencies taken from the network, not from the pinned repository
         if: ${{ !cancelled() }}
         continue-on-error: true   # a report: nothing waits for it
         run: |
+          if [ -f app/android/tauri.conf.json ]; then project=app/android/gen/android; else project=android; fi
+          if [ -f scripts/ci_downloads.py ] && grep -q gradle-downloaded scripts/ci_downloads.py; then
+            python3 scripts/ci_downloads.py gradle-downloaded "$RUNNER_TEMP/jaunt-downloads/maven" "$project"
+            exit 0
+          fi
           cache="$HOME/.gradle/caches/modules-2/files-2.1"
           found=$(find "$cache" -mindepth 3 -maxdepth 3 -type d 2>/dev/null | sed "s|^$cache/||" | sort)
           if [ -z "$found" ]; then echo 'Gradle downloaded no dependency'; exit 0; fi
