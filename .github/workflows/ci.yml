@@ -8,7 +8,14 @@ name: CI
 # kind=hotfix (-f base=<production source>) tests a commit of maint/production with the plan of its own diff from that base:
 # "CI hotfix <commit> over <base>", which the release queue accepts in place of CI main for a hotfix of relay/** alone
 # (scripts/release_pipeline.py `validate_hotfix_checks`, docs/DEPLOYMENT.md "Hotfix releases").
-run-name: CI ${{ inputs.kind }} ${{ inputs.sha }}${{ inputs.kind == 'hotfix' && format(' over {0}', inputs.base) || '' }}
+# A pass of jaunt on a candidate of the shared crates (-f nebul=<nebul-src commit>, kind pr; nebul-src's docs/RELEASING.md, "Pass
+# 2 and 3", ops-0020): sha is jaunt's base, the commit nebul-src's products.toml names at the candidate, and the run is titled
+# "Nebul <candidate> on <base>", which nebul-src's scripts/nebul_version.py `passes` reads and the release queue never does. Each job's
+# fetch step puts the candidate in (NEBUL_CANDIDATE, check_public_ops.NEBUL_FETCH_PASS); the plan runs the jobs that build or test
+# the crates (rust-host, desktop-agent, client-link, conformance, rust-build, rust-e2e, rust-desktop-e2e, app, app-platforms), their
+# test steps run again on the base when they fail on the candidate (NEBUL_RETRY), and the job `verdict` says whether the pass is green:
+#   gh workflow run ci.yml --repo moukrea/jaunt -f sha=<base> -f nebul=<candidate>
+run-name: ${{ inputs.nebul != '' && format('Nebul {0} on {1}', inputs.nebul, inputs.sha) || format('CI {0} {1}{2}', inputs.kind, inputs.sha, inputs.kind == 'hotfix' && format(' over {0}', inputs.base) || '') }}
 on:
   workflow_dispatch:
     inputs:
@@ -29,15 +36,21 @@ on:
         description: 'hotfix: the production source it fixes (40 lowercase hexadecimal characters); empty otherwise'
         required: false
         default: ''
+      nebul:
+        description: 'A pass on a nebul-src candidate: its commit (40 lowercase hexadecimal characters), sha being jaunt''s base from its products.toml; empty otherwise'
+        required: false
+        default: ''
 permissions: {}
 # Restores, never saves (cache-mode, enforced by GitHub's cache service): the commit under test may be a proposed change,
 # and what a run on main saves, every later run on main restores (scripts/check_public_ops.py).
 cache-mode: read
 concurrency:
-  group: ci-${{ inputs.kind }}-${{ inputs.pr || inputs.sha }}
+  group: ci-${{ inputs.kind }}-${{ inputs.nebul != '' && format('nebul-{0}-', inputs.nebul) || '' }}${{ inputs.pr || inputs.sha }}
   cancel-in-progress: ${{ inputs.kind == 'pr' }}
 env:
   PYTEST_ADDOPTS: --tb=line
+  # Empty but in a pass on a nebul-src candidate (the fetch step of every job reads it).
+  NEBUL_CANDIDATE: ${{ inputs.nebul }}
 jobs:
   guard:
     runs-on: ubuntu-latest
@@ -49,8 +62,11 @@ jobs:
           KIND: ${{ inputs.kind }}
           PR: ${{ inputs.pr }}
           BASE: ${{ inputs.base }}
+          NEBUL: ${{ inputs.nebul }}
         run: |
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "sha must be a full commit id (40 lowercase hexadecimal characters)"; exit 1; }
+          [[ -z "$NEBUL" || "$NEBUL" =~ ^[0-9a-f]{40}$ ]] || { echo "nebul must be a full nebul-src commit id (40 lowercase hexadecimal characters)"; exit 1; }
+          [[ -z "$NEBUL" || ( "$KIND" == pr && -z "$PR" ) ]] || { echo "nebul: a pass on a candidate is kind pr, with no pr number"; exit 1; }
           [[ "$KIND" == main || "$KIND" == pr || "$KIND" == hotfix ]] || { echo "kind must be main, pr or hotfix"; exit 1; }
           [[ -z "$PR" || "$PR" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "pr must be a number"; exit 1; }
           if [[ "$KIND" == hotfix ]]; then
@@ -100,9 +116,25 @@ jobs:
           KIND: ${{ inputs.kind }}
           SHA: ${{ inputs.sha }}
           BASE: ${{ inputs.base }}
+          NEBUL: ${{ inputs.nebul }}
         run: |
           PLAN="$RUNNER_TEMP/plan.txt"
-          if [ "$KIND" = pr ] && [ -f scripts/ci_plan.py ]; then
+          if [ -n "$NEBUL" ]; then
+            # A pass on a nebul-src candidate: the jobs that build or test the shared crates, every one of them. A base that holds its
+            # crates (no lock names nebul-src) would leave every fetch step with nothing to fetch and the pass green without the candidate.
+            if ! git grep -q '^source = "git+https://github.com/moukrea/nebul-src' -- '*Cargo.lock' || [ ! -f scripts/nebul_version.py ]; then
+              echo "::error::jaunt $SHA does not take nebul-src's crates by numbered versions (no Cargo.lock names nebul-src, or no scripts/nebul_version.py): a pass on a candidate needs a base that does"
+              exit 1
+            fi
+            {
+              echo 'host_matrix=[]'
+              echo 'groups=[]'
+              echo shells=false direct_tls=false fedora=false windows=false desktop_agent=true network_bench=false android=false client_link=true app=true app_package=false rust_host=true conformance=true parity=false rust_e2e=true | tr ' ' '\n'
+              echo 'flake_tests='
+              echo 'flake_suites=[]'
+              echo 'flake_e2e={}'
+            } > "$PLAN"
+          elif [ "$KIND" = pr ] && [ -f scripts/ci_plan.py ]; then
             python3 scripts/ci_plan.py --base origin/main --head "$SHA" > "$PLAN"
           elif [ "$KIND" = hotfix ] && [ -f scripts/ci_plan.py ]; then
             # A hotfix of maint/production: the plan of its own diff from the production source it fixes.
@@ -271,6 +303,7 @@ jobs:
           if-no-files-found: ignore
   lint:
     needs: guard
+    if: inputs.nebul == ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -378,6 +411,22 @@ jobs:
   # A green "CI main <sha>" starts the release queue itself: GitHub starts no workflow_run for a CI
   # run that the queue dispatched with GITHUB_TOKEN, while a workflow_dispatch it may trigger. (A run
   # a person dispatched also triggers the workflow_run path; the queue's lock makes the second a no-op.)
+  # A pass on a nebul-src candidate: what nebul-src's scripts/nebul_version.py `passes` reads. Green only when `test` (every
+  # planned job) succeeded; skipped in every other run.
+  verdict:
+    needs: [plan, test]
+    if: always() && inputs.nebul != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job of the pass succeeded
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "plan: $PLAN_RESULT, test: $TEST_RESULT"
+          test "$PLAN_RESULT" = success && test "$TEST_RESULT" = success
   release:
     needs: [lint, test]
     if: inputs.kind == 'main' && success()
@@ -445,6 +494,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - name: Repeat the changed tests under load
         env:
           TESTS: ${{ matrix.tests }}
@@ -515,6 +582,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - name: Repeat the changed suite under load
         env:
           SUITE: ${{ matrix.suite }}
@@ -603,6 +688,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
@@ -726,6 +829,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: present
         run: if [ -f tests/android_pick_upload_e2e.py ] && grep -q cargoBuild android/app/build.gradle; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'Not in this source'; fi
       - if: steps.present.outputs.present == 'true'
@@ -994,6 +1115,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: crate
         shell: bash
         run: if [ -f agent/desktop/ci.sh ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo "No desktop agent in this commit"; fi
@@ -1057,6 +1196,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.13'
@@ -1175,6 +1332,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: crates
         run: if [ -f crates/ci.sh ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No Rust host in this source'; fi
       - if: steps.crates.outputs.present == 'true'
@@ -1201,7 +1376,7 @@ jobs:
           NEBUL_PIN_REQUIRED: '1'
         run: |
           if [ -f tests/test_nebul_pin.py ] && [ -f tests/test_ci_plan.py ] && [ -f tests/test_ci_merge.py ]; then
-            python -m pytest -q --tb=line -p no:cacheprovider --noconftest \
+            ${NEBUL_RETRY:+$NEBUL_RETRY} python -m pytest -q --tb=line -p no:cacheprovider --noconftest \
               tests/test_ci_plan.py::test_the_crates_the_rust_host_is_built_from_are_read_from_its_manifest \
               tests/test_ci_plan.py::test_the_crates_the_agent_is_built_from_are_read_from_its_manifest \
               tests/test_ci_merge.py::test_every_rust_file_only_windows_compiles_lies_in_the_windows_paths \
@@ -1253,6 +1428,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: suite
         run: if [ -f tests/conformance/support.py ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No conformance suites in this source'; fi
       - if: steps.suite.outputs.present == 'true'
@@ -1328,6 +1521,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: suite
         run: if [ -f tests/conformance/support.py ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No conformance suites in this source'; fi
       - if: steps.suite.outputs.present == 'true'
@@ -1417,6 +1628,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: suite
         run: if [ -f tests/conformance/support.py ] && [ -f tests/conformance/conformance_desktop.py ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No remote desktop conformance suite in this source'; fi
       - if: steps.suite.outputs.present == 'true'
@@ -1518,6 +1747,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: rust
         run: if [ -f scripts/ci_rust_e2e.py ] && [ -f crates/jaunt-host/src/daemon.rs ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No Rust host end-to-end runner in this source'; fi
       - if: steps.rust.outputs.present == 'true'
@@ -1689,6 +1936,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: runner
         run: if [ -f tests/desktop_load_e2e.py ] && [ -f crates/jaunt-host/src/remote_desktop/mod.rs ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No Rust remote desktop in this source'; fi
       - if: steps.runner.outputs.present == 'true'
@@ -1920,6 +2185,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.13'
@@ -1932,7 +2215,7 @@ jobs:
       # The link's format and clippy with warnings denied, by the source's own client/link/lint.sh (with the rust-host job's Rust
       # release, which it installs); a source without it has none.
       - run: if [ -f client/link/lint.sh ]; then bash client/link/lint.sh; else echo 'Not in this source'; fi
-      - run: if [ -f client/link/Cargo.toml ]; then cargo test -p jaunt-link --locked --message-format short; else echo 'Not in this source'; fi
+      - run: if [ -f client/link/Cargo.toml ]; then ${NEBUL_RETRY:+$NEBUL_RETRY} cargo test -p jaunt-link --locked --message-format short ${NEBUL_RETRY:+--no-fail-fast}; else echo 'Not in this source'; fi
       - run: if [ -f tests/native_link_e2e.py ]; then python tests/native_link_e2e.py; else echo 'Not in this source'; fi
       - name: Flake gate for the suites this change adds or edits
         if: contains(needs.plan.outputs.flake_e2e, '"client_link":')
@@ -2000,6 +2283,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: crate
         run: if [ -f app/Cargo.toml ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No app in this source'; fi
       - if: steps.crate.outputs.present == 'true'
@@ -2042,7 +2343,7 @@ jobs:
         run: cargo clippy --locked --message-format short --all-targets -- -D warnings
       - if: steps.crate.outputs.present == 'true'
         working-directory: app
-        run: cargo test --locked --message-format short
+        run: ${NEBUL_RETRY:+$NEBUL_RETRY} cargo test --locked --message-format short ${NEBUL_RETRY:+--no-fail-fast}
       - if: steps.crate.outputs.present == 'true'
         run: if [ -f tests/app_shim.test.mjs ]; then node --test tests/app_shim.test.mjs; else echo 'Not in this source'; fi
       - if: steps.crate.outputs.present == 'true'
@@ -2160,6 +2461,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: crate
         run: if [ -f app/Cargo.toml ] && [ -f tests/app_selftest_e2e.py ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'Not in this source'; fi
       - if: steps.crate.outputs.present == 'true'
@@ -2297,6 +2616,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - id: crate
         run: if [ -f app/nsis-hooks.nsh ] && [ -f scripts/check_app_package.mjs ] && [ -f scripts/desktop_assets.py ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No packaging in this source'; fi
       - if: steps.crate.outputs.present == 'true'
@@ -2460,6 +2797,24 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       - name: Flake gate for the suites this change adds or edits
         if: contains(needs.plan.outputs.flake_e2e, '"network_bench":')
         env:
