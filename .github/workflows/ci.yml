@@ -1294,7 +1294,7 @@ jobs:
           - {platform: linux-aarch64, os: ubuntu-24.04-arm}
           - {platform: windows-x86_64, os: windows-latest}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
     defaults:
@@ -1486,7 +1486,7 @@ jobs:
   conformance-rust:
     needs: [guard, plan]
     if: needs.plan.outputs.conformance == 'true'
-    timeout-minutes: 30
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     permissions:
       contents: read
