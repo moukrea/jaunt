@@ -1589,7 +1589,7 @@ jobs:
         run: echo 'The Rust conformance suite passed on this run.'
   # The remote desktop's conformance suite (the `desktop` marker, conformance_desktop.py: a stand-in desktop agent and devices on real direct
   # links, about 3 minutes a leg on a workstation) is a job of its own, so that `conformance` stays well under its timeout: the same
-  # steps, the same planning (the `conformance` flag), the same legs (the Python host required, the Rust host reporting).
+  # steps, the same planning (the `conformance` flag), the same two legs, the Python host and the Rust host, both required.
   conformance-desktop:
     needs: [guard, plan, rust-build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.conformance == 'true' && needs.rust-build.result != 'failure' }}
@@ -1696,9 +1696,8 @@ jobs:
           else
             cargo build --locked --message-format short -p jaunt-host -p jaunt-launch -p jaunt-emulator
           fi
-      - name: The Rust host (reporting)
+      - name: The Rust host
         if: steps.rust.outputs.present == 'true'
-        continue-on-error: true   # reporting: no publish guard reads it (the Python host's leg above is required)
         env:
           JAUNT_LINK_PROBE: ${{ github.workspace }}/target/debug/examples/probe
           jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
@@ -1893,9 +1892,10 @@ jobs:
         run: if [ -f scripts/parity_inventory.py ]; then python scripts/parity_inventory.py --report --summary "$GITHUB_STEP_SUMMARY"; fi
   # The remote desktop's end-to-end suites with the real desktop agent (tests/desktop_e2e.py, desktop_gnome_lock_e2e.py (a private headless
   # GNOME: unlocked it plays; a stand-in for GNOME's refusal while locked: the host's plain words), desktop_control_e2e.py,
-  # desktop_resolution_e2e.py and desktop_load_e2e.py: Google Chrome, a private Xvfb, a GTK window, the agent built as in app_desktop_e2e),
+  # desktop_resolution_e2e.py and desktop_load_e2e.py: Google Chrome, a private Xvfb, a GTK window, the agent built as in app_desktop_e2e;
+  # then desktop_cloud_e2e.py, which only a Rust host can run),
   # against the Rust host (`jaunt_HOST_CMD`, built once by `rust-build`). The Python host runs the same four in agent/desktop/ci.sh
-  # (job desktop-agent, part web). In the `test` gate as having run (planned, it must have succeeded: the job itself never fails); each suite's verdict, seconds and
+  # (job desktop-agent, part web). In the `test` gate: every suite runs, then a red one fails the job; each suite's verdict, seconds and
   # PASS/FAIL lines go to the run's summary, its output to the artifact. web_desktop_e2e is rust-e2e's (group lifecycle). The load suite
   # is the one that needs a quiet machine (four Chrome instances and the agent at once): this runner is where it is judged.
   rust-desktop-e2e:
@@ -1991,15 +1991,16 @@ jobs:
           export jaunt_HOST_CMD=$PWD/target/debug/jaunt jaunt_DESKTOP_AGENT=$PWD/target/release/jaunt-desktop-agent jaunt_DESKTOP_OPENH264=$openh264
           export jaunt_CHROME=$(command -v google-chrome) JAUNT_CHROME=$(command -v google-chrome)
           {
-            echo '### Remote desktop end to end, Rust host (reporting)'
+            echo '### Remote desktop end to end, Rust host'
             echo
             echo '| suite | result | seconds |'
             echo '|---|---|---|'
           } >> "$GITHUB_STEP_SUMMARY"
+          failed=0   # every suite runs, then a red one fails the job
           for suite in desktop_e2e desktop_gnome_lock_e2e desktop_control_e2e desktop_resolution_e2e desktop_load_e2e; do
             if [ -f "tests/$suite.py" ]; then
               began=$SECONDS
-              if timeout -k 15 900 python "tests/$suite.py" > "dist/rust-desktop/$suite.txt" 2>&1; then result=passed; else result=failed; fi
+              if timeout -k 15 900 python "tests/$suite.py" > "dist/rust-desktop/$suite.txt" 2>&1; then result=passed; else result=failed; failed=1; fi
               echo "== $suite: $result in $((SECONDS - began)) s"
               grep -E '^(PASS|FAIL)' "dist/rust-desktop/$suite.txt" | cut -c1-400 || tail -n 5 "dist/rust-desktop/$suite.txt"
               echo "| $suite | $result | $((SECONDS - began)) |" >> "$GITHUB_STEP_SUMMARY"
@@ -2007,6 +2008,26 @@ jobs:
               echo "| $suite | not in this source | |" >> "$GITHUB_STEP_SUMMARY"
             fi
           done
+          exit $failed
+      # A view through jaunt's own TURN server (tests/desktop_cloud_e2e.py), on the network bench's namespaces: nft closes the phone's network,
+      # coturn is that server, never started as a service here (policy-rc.d refuses every service start during the install).
+      - if: steps.runner.outputs.present == 'true'
+        run: |
+          [ -f tests/desktop_cloud_e2e.py ] || { echo 'Not in this source'; exit 0; }
+          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d > /dev/null
+          sudo chmod 755 /usr/sbin/policy-rc.d
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nftables libnss3-tools coturn
+          sudo rm -f /usr/sbin/policy-rc.d
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 || true
+          out=dist/rust-desktop/desktop_cloud_e2e.txt
+          export jaunt_HOST_CMD=$PWD/target/debug/jaunt jaunt_DESKTOP_AGENT=$PWD/target/release/jaunt-desktop-agent JAUNT_NETBENCH_REQUIRED=1
+          export jaunt_DESKTOP_OPENH264=$(python host/jaunt/openh264.py "$PWD/target/openh264") jaunt_CHROME=$(command -v google-chrome)
+          began=$SECONDS
+          if timeout -k 15 900 python tests/desktop_cloud_e2e.py > "$out" 2>&1 && ! grep -q '^SKIP' "$out"; then result=passed; else result=failed; fi
+          echo "== desktop_cloud_e2e: $result in $((SECONDS - began)) s"
+          grep -E '^(PASS|FAIL|SKIP)' "$out" | cut -c1-400 || tail -n 5 "$out"
+          echo "| desktop_cloud_e2e | $result | $((SECONDS - began)) |" >> "$GITHUB_STEP_SUMMARY"
+          [ "$result" = passed ]
       - if: always() && steps.runner.outputs.present == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -2074,85 +2095,13 @@ jobs:
     # certificate flow against Pebble (Let's Encrypt's test CA, pinned) with a fake Cloudflare DNS API,
     # then headless Chromium reaching a real host through its TURN server over TLS only. No real
     # certificate and no real DNS record is ever made. The TURN server's and the host's unit tests run in `host`.
-    needs: [guard, plan, downloads]
-    if: needs.plan.outputs.direct_tls == 'true'
-    timeout-minutes: 20
-    runs-on: ubuntu-latest
-    # Every suite that skips itself is listed in the summary; one that was asked for and did not run fails (scripts/ci_skips).
-    env:
-      PYTHONPATH: ${{ github.workspace }}/scripts/ci_skips
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: ${{ vars.JAUNT_SOURCE_REPO }}
-          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
-          ref: ${{ inputs.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.13'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '22'
-      # From this run's `downloads` job, as an artifact: never a cache restore in a job that runs the commit under test (a cache's
-      # tar extracts anywhere on the runner). The script below checks each file against this commit's pins and downloads what is
-      # missing or differs (also when that job could not fetch it).
-      - if: hashFiles('scripts/ci_downloads.py') != ''
-        continue-on-error: true   # plumbing: the script below downloads what the artifact lacks
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: jaunt-downloads
-          path: ${{ runner.temp }}/jaunt-downloads
-      - name: Pebble and its DNS test server, pinned releases checked by SHA-256
-        run: |
-          set -e
-          dir="$RUNNER_TEMP/pebble"; mkdir -p "$dir"
-          # The two archives: pinned files from scripts/ci_downloads.py (the downloads job's; GitHub only if missing). A source from before
-          # it downloads them as it did.
-          if [ -f scripts/ci_downloads.py ]; then
-            python3 scripts/ci_downloads.py fetch "$RUNNER_TEMP/jaunt-downloads" pebble pebble-challtestsrv
-            cp "$RUNNER_TEMP/jaunt-downloads/pebble-linux-amd64.tar.gz" "$dir/pebble.tar.gz"
-            cp "$RUNNER_TEMP/jaunt-downloads/pebble-challtestsrv-linux-amd64.tar.gz" "$dir/challtestsrv.tar.gz"
-          else
-            base=https://github.com/letsencrypt/pebble/releases/download/v2.10.1
-            curl -sSLf -o "$dir/pebble.tar.gz" "$base/pebble-linux-amd64.tar.gz"
-            curl -sSLf -o "$dir/challtestsrv.tar.gz" "$base/pebble-challtestsrv-linux-amd64.tar.gz"
-          fi
-          cd "$dir"
-          echo "4f2fcb5bca8c85c9cf73ad140fccfc0d2be40bd81ab99879c79b7b8a0b4f70ed  pebble.tar.gz" | sha256sum -c -
-          echo "e93a5aa25ecdf3af2f9fbb2de32b0173e64a2eae81002a4ccfe35fa6f4f60b92  challtestsrv.tar.gz" | sha256sum -c -
-          tar xzf pebble.tar.gz
-          tar xzf challtestsrv.tar.gz
-          # The release archives store both binaries without the executable bit.
-          chmod +x pebble-linux-amd64/linux/amd64/pebble pebble-challtestsrv-linux-amd64/linux/amd64/pebble-challtestsrv
-          echo "PEBBLE_BIN=$dir/pebble-linux-amd64/linux/amd64/pebble" >> "$GITHUB_ENV"
-          echo "PEBBLE_CHALLTESTSRV_BIN=$dir/pebble-challtestsrv-linux-amd64/linux/amd64/pebble-challtestsrv" >> "$GITHUB_ENV"
-      - run: npm ci
-      - run: npm run prepare-web
-      - run: if [ -f tests/relay_acme.miniflare.mjs ]; then npm run test:relay-acme; else echo 'Not in this source'; fi
-      - run: pip install -e . -r requirements-dev.txt
-      # Ubuntu's mirror sometimes hands a large package out at 15-30 kB/s and apt waits for it (one Playwright
-      # install in eight took 5 to 16 minutes, October 2026): scripts/apt_prefetch.sh downloads the packages
-      # first, dropping a download below 300 kB/s for 8 s for the next mirror; apt then finds them in its archive.
-      - run: printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "5";\n' | sudo tee /etc/apt/apt.conf.d/99-jaunt-ci
-      - run: if [ -f scripts/apt_prefetch.sh ]; then bash scripts/apt_prefetch.sh libnss3-tools; fi
-      - run: sudo apt-get install -y libnss3-tools
-      - run: if [ -f scripts/apt_prefetch.sh ]; then bash scripts/apt_prefetch.sh --playwright; else echo 'Not in this source'; fi
-      - run: python -m playwright install --with-deps chromium
-      - run: if [ -f tests/direct_tls_e2e.py ]; then python tests/direct_tls_e2e.py; else echo 'Not in this source'; fi
-  client-link:
-    # The native client link (client/link, docs/NATIVE_LINK.md; the Android app's link to a host): its Rust tests, then its
-    # probe against the real host and a real relay (pairing, the direct link, a web stream, the relay as the fallback, the
-    # lock of the Links manager). The vectors the Python host makes for it run in `host` (tests/test_link_vectors.py).
-    # Planned when client/ or what it mirrors of the host's crypto and direct link changes (scripts/ci_plan.py).
-    needs: [guard, plan]
-    if: needs.plan.outputs.client_link == 'true'
+    needs: [guard, plan, downloads, rust-build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.direct_tls == 'true' && needs.rust-build.result != 'failure' }}
     timeout-minutes: 30
     runs-on: ubuntu-latest
     # Every suite that skips itself is listed in the summary; one that was asked for and did not run fails (scripts/ci_skips).
     env:
+      RUSTUP_TOOLCHAIN: '1.91.1'
       PYTHONPATH: ${{ github.workspace }}/scripts/ci_skips
     permissions:
       contents: read
@@ -2209,6 +2158,150 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
+      # From this run's `downloads` job, as an artifact: never a cache restore in a job that runs the commit under test (a cache's
+      # tar extracts anywhere on the runner). The script below checks each file against this commit's pins and downloads what is
+      # missing or differs (also when that job could not fetch it).
+      - if: hashFiles('scripts/ci_downloads.py') != ''
+        continue-on-error: true   # plumbing: the script below downloads what the artifact lacks
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: jaunt-downloads
+          path: ${{ runner.temp }}/jaunt-downloads
+      - name: Pebble and its DNS test server, pinned releases checked by SHA-256
+        run: |
+          set -e
+          dir="$RUNNER_TEMP/pebble"; mkdir -p "$dir"
+          # The two archives: pinned files from scripts/ci_downloads.py (the downloads job's; GitHub only if missing). A source from before
+          # it downloads them as it did.
+          if [ -f scripts/ci_downloads.py ]; then
+            python3 scripts/ci_downloads.py fetch "$RUNNER_TEMP/jaunt-downloads" pebble pebble-challtestsrv
+            cp "$RUNNER_TEMP/jaunt-downloads/pebble-linux-amd64.tar.gz" "$dir/pebble.tar.gz"
+            cp "$RUNNER_TEMP/jaunt-downloads/pebble-challtestsrv-linux-amd64.tar.gz" "$dir/challtestsrv.tar.gz"
+          else
+            base=https://github.com/letsencrypt/pebble/releases/download/v2.10.1
+            curl -sSLf -o "$dir/pebble.tar.gz" "$base/pebble-linux-amd64.tar.gz"
+            curl -sSLf -o "$dir/challtestsrv.tar.gz" "$base/pebble-challtestsrv-linux-amd64.tar.gz"
+          fi
+          cd "$dir"
+          echo "4f2fcb5bca8c85c9cf73ad140fccfc0d2be40bd81ab99879c79b7b8a0b4f70ed  pebble.tar.gz" | sha256sum -c -
+          echo "e93a5aa25ecdf3af2f9fbb2de32b0173e64a2eae81002a4ccfe35fa6f4f60b92  challtestsrv.tar.gz" | sha256sum -c -
+          tar xzf pebble.tar.gz
+          tar xzf challtestsrv.tar.gz
+          # The release archives store both binaries without the executable bit.
+          chmod +x pebble-linux-amd64/linux/amd64/pebble pebble-challtestsrv-linux-amd64/linux/amd64/pebble-challtestsrv
+          echo "PEBBLE_BIN=$dir/pebble-linux-amd64/linux/amd64/pebble" >> "$GITHUB_ENV"
+          echo "PEBBLE_CHALLTESTSRV_BIN=$dir/pebble-challtestsrv-linux-amd64/linux/amd64/pebble-challtestsrv" >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      # The host under test is the one people run (the Rust host): the build `rust-build` makes, taken from it when this run has it.
+      - if: needs.rust-build.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true   # plumbing: the host is built here when the artifact did not come
+        with:
+          name: rust-host
+          path: target/debug
+      - run: |
+          if [ -s target/debug/jaunt ] && [ -s target/debug/jaunt-launch ] && [ -s target/debug/libjaunt_emulator.so ]; then
+            chmod +x target/debug/jaunt target/debug/jaunt-launch
+          else
+            cargo build --locked --message-format short -p jaunt-host -p jaunt-launch -p jaunt-emulator
+          fi
+      - run: npm ci
+      - run: npm run prepare-web
+      - run: if [ -f tests/relay_acme.miniflare.mjs ]; then npm run test:relay-acme; else echo 'Not in this source'; fi
+      - run: pip install -e . -r requirements-dev.txt
+      # Ubuntu's mirror sometimes hands a large package out at 15-30 kB/s and apt waits for it (one Playwright
+      # install in eight took 5 to 16 minutes, October 2026): scripts/apt_prefetch.sh downloads the packages
+      # first, dropping a download below 300 kB/s for 8 s for the next mirror; apt then finds them in its archive.
+      - run: printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "5";\n' | sudo tee /etc/apt/apt.conf.d/99-jaunt-ci
+      - run: if [ -f scripts/apt_prefetch.sh ]; then bash scripts/apt_prefetch.sh libnss3-tools; fi
+      - run: sudo apt-get install -y libnss3-tools
+      - run: if [ -f scripts/apt_prefetch.sh ]; then bash scripts/apt_prefetch.sh --playwright; else echo 'Not in this source'; fi
+      - run: python -m playwright install --with-deps chromium
+      - run: if [ -f tests/direct_tls_e2e.py ]; then python tests/direct_tls_e2e.py; else echo 'Not in this source'; fi
+        env:
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+  client-link:
+    # The native client link (client/link, docs/NATIVE_LINK.md; the Android app's link to a host): its Rust tests, then its
+    # probe against the real host and a real relay (pairing, the direct link, a web stream, the relay as the fallback, the
+    # lock of the Links manager). The vectors the Python host makes for it run in `host` (tests/test_link_vectors.py).
+    # Planned when client/ or what it mirrors of the host's crypto and direct link changes (scripts/ci_plan.py).
+    needs: [guard, plan, rust-build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.client_link == 'true' && needs.rust-build.result != 'failure' }}
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    # Every suite that skips itself is listed in the summary; one that was asked for and did not run fails (scripts/ci_skips).
+    env:
+      RUSTUP_TOOLCHAIN: '1.91.1'
+      PYTHONPATH: ${{ github.workspace }}/scripts/ci_skips
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ vars.JAUNT_SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: The shared crates (nebul-src), then its key forgotten
+        shell: bash
+        env:
+          NEBUL_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
+        run: |
+          set -euo pipefail
+          locks=()
+          for lock in Cargo.lock app/Cargo.lock; do
+            if [ -f "$lock" ] && grep -q '^source = "git+https://github.com/moukrea/nebul-src' "$lock"; then locks+=("$lock"); fi
+          done
+          [ ${#locks[@]} -gt 0 ] || { echo 'This source holds its crates: nothing to fetch'; exit 0; }
+          [ -n "$NEBUL_KEY" ] || { echo '::error::NEBUL_SRC_READ_KEY is missing (a read-only deploy key of moukrea/nebul-src)'; exit 1; }
+          env -u RUSTUP_TOOLCHAIN cargo --version > /dev/null || { echo '::error::No default Rust toolchain on this runner: the fetch runs cargo before the job installs its own'; exit 1; }
+          tmp=$RUNNER_TEMP; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$tmp"); fi
+          key="$tmp/nebul_src"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$NEBUL_KEY" > "$key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$tmp/known_hosts"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      # The host under test is the one people run (the Rust host): the build `rust-build` makes, taken from it when this run has it.
+      - if: needs.rust-build.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true   # plumbing: the host is built here when the artifact did not come
+        with:
+          name: rust-host
+          path: target/debug
+      - run: |
+          if [ -s target/debug/jaunt ] && [ -s target/debug/jaunt-launch ] && [ -s target/debug/libjaunt_emulator.so ]; then
+            chmod +x target/debug/jaunt target/debug/jaunt-launch
+          else
+            cargo build --locked --message-format short -p jaunt-host -p jaunt-launch -p jaunt-emulator
+          fi
       - run: pip install -e . -r requirements-dev.txt
       - run: npm ci
       - run: npm run prepare-web
@@ -2217,10 +2310,13 @@ jobs:
       - run: if [ -f client/link/lint.sh ]; then bash client/link/lint.sh; else echo 'Not in this source'; fi
       - run: if [ -f client/link/Cargo.toml ]; then ${NEBUL_RETRY:+$NEBUL_RETRY} cargo test -p jaunt-link --locked --message-format short ${NEBUL_RETRY:+--no-fail-fast}; else echo 'Not in this source'; fi
       - run: if [ -f tests/native_link_e2e.py ]; then python tests/native_link_e2e.py; else echo 'Not in this source'; fi
+        env:
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
       - name: Flake gate for the suites this change adds or edits
         if: contains(needs.plan.outputs.flake_e2e, '"client_link":')
         env:
           SUITES: ${{ join(fromJSON(needs.plan.outputs.flake_e2e)['client_link'], ' ') }}
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
         run: if [ -f scripts/flake_gate.py ] && [ -n "$SUITES" ]; then python scripts/flake_gate.py run $SUITES; fi
   # The network bench (tests/net_bench.py): simulated networks in network namespaces (NATs, a network
   # that lets out only TCP 443, a router running miniupnpd), a real host, the test relay and Chromium;
@@ -2233,6 +2329,7 @@ jobs:
         if: contains(needs.plan.outputs.flake_e2e, '"direct_tls":')
         env:
           SUITES: ${{ join(fromJSON(needs.plan.outputs.flake_e2e)['direct_tls'], ' ') }}
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
         run: if [ -f scripts/flake_gate.py ] && [ -n "$SUITES" ]; then python scripts/flake_gate.py run $SUITES; fi
   app:
     # The client app on Tauri 2 (app/, docs/DESKTOP_APP.md; not released yet: the Electron app ships until the cutover). Its Rust
@@ -2710,12 +2807,14 @@ jobs:
           JAUNT_PACKAGE_INSTALL_TEST: '1'
         run: if [ -f scripts/check_app_package.mjs ]; then node scripts/check_app_package.mjs --install-windows dist/desktop/jaunt-app-*-x64.exe; fi
   network-bench:
-    needs: [guard, plan]
-    if: needs.plan.outputs.network_bench == 'true'
-    timeout-minutes: 30
+    needs: [guard, plan, rust-build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.network_bench == 'true' && needs.rust-build.result != 'failure' }}
+    # (its own steps take some 17 minutes after the set-up, and the flake gate's repeats up to as many again)
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     # Every suite that skips itself is listed in the summary; one that was asked for and did not run fails (scripts/ci_skips).
     env:
+      RUSTUP_TOOLCHAIN: '1.91.1'
       PYTHONPATH: ${{ github.workspace }}/scripts/ci_skips
     permissions:
       contents: read
@@ -2726,56 +2825,7 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_READ_KEY }}
           ref: ${{ inputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.13'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '22'
-      - run: pip install -e . -r requirements-dev.txt
-      - run: npm ci
-      - run: npm run prepare-web
-      # Ubuntu's mirror sometimes hands a large package out at 15-30 kB/s and apt waits for it (one Playwright
-      # install in eight took 5 to 16 minutes, October 2026): scripts/apt_prefetch.sh downloads the packages
-      # first, dropping a download below 300 kB/s for 8 s for the next mirror; apt then finds them in its archive.
-      - run: printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "5";\n' | sudo tee /etc/apt/apt.conf.d/99-jaunt-ci
-      - run: if [ -f scripts/apt_prefetch.sh ]; then bash scripts/apt_prefetch.sh --playwright; else echo 'Not in this source'; fi
-      - run: python -m playwright install --with-deps chromium
-      # nft, miniupnpd for the bench's router and coturn for its TURN server (stage 4) only: never started
-      # as services on the runner's own network (policy-rc.d refuses every service start during the install).
-      - name: Network tools for the bench
-        run: |
-          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
-          sudo chmod 755 /usr/sbin/policy-rc.d
-          if [ -f scripts/apt_prefetch.sh ]; then bash scripts/apt_prefetch.sh nftables miniupnpd-nftables libnss3-tools coturn; fi
-          sudo apt-get update -q
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends nftables miniupnpd-nftables libnss3-tools coturn
-          sudo rm -f /usr/sbin/policy-rc.d
-          if systemctl is-active --quiet miniupnpd; then sudo systemctl stop miniupnpd; fi
-          if systemctl is-active --quiet coturn; then sudo systemctl stop coturn; fi
-      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor; the bench needs one
-      # (it runs unprivileged inside it, as on a workstation).
-      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: if [ -f tests/net_bench.py ]; then python tests/net_bench.py; else echo 'Not in this source'; fi
-        env:
-          JAUNT_NETBENCH_REQUIRED: '1'
-          JAUNT_NETBENCH_COTURN: required
-      # Electron downloads its binary on first start; the bench starts the app inside a network namespace that has no
-      # route to the internet, so fetch it here first.
-      - run: node node_modules/electron/install.js
-      # A phone on a mobile network: fetches of every kind (gzip with a Content-Length, Range, 16 MB files) over a link that is
-      # cut for 12 s (a cell handover) all succeed. It shapes the link with tc in a user and network namespace, like the bench above.
-      - run: if [ -f tests/web_bench.py ]; then JAUNT_BENCH_STRESS=2 xvfb-run -a -s "-screen 0 1280x1024x24" python tests/web_bench.py; else echo 'Not in this source'; fi
-        timeout-minutes: 10
-        env:
-          JAUNT_BENCH_REQUIRED: '1'
-      # The e2e suites this change adds or edits, repeated under load (scripts/flake_gate.py): the same
-      # environment as their normal run above. The step runs only when the plan names this job (an empty
-      # output, from a source whose plan script predates the gate, or `{}`, names none: fromJSON of an empty
-      # string is an error that fails the job).
-      # (the gate may build what a suite needs first, scripts/flake_gate.py PREPARE: the shared crates first, under the gate's condition)
       - name: The shared crates (nebul-src), then its key forgotten
-        if: contains(needs.plan.outputs.flake_e2e, '"network_bench":')
         shell: bash
         env:
           NEBUL_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
@@ -2815,10 +2865,85 @@ jobs:
             echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
             echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
           fi
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      # The host under test is the one people run (the Rust host): the build `rust-build` makes, taken from it when this run has it.
+      - if: needs.rust-build.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true   # plumbing: the host is built here when the artifact did not come
+        with:
+          name: rust-host
+          path: target/debug
+      - run: |
+          if [ -s target/debug/jaunt ] && [ -s target/debug/jaunt-launch ] && [ -s target/debug/libjaunt_emulator.so ]; then
+            chmod +x target/debug/jaunt target/debug/jaunt-launch
+          else
+            cargo build --locked --message-format short -p jaunt-host -p jaunt-launch -p jaunt-emulator
+          fi
+      - run: pip install -e . -r requirements-dev.txt
+      - run: npm ci
+      - run: npm run prepare-web
+      # Ubuntu's mirror sometimes hands a large package out at 15-30 kB/s and apt waits for it (one Playwright
+      # install in eight took 5 to 16 minutes, October 2026): scripts/apt_prefetch.sh downloads the packages
+      # first, dropping a download below 300 kB/s for 8 s for the next mirror; apt then finds them in its archive.
+      - run: printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "5";\n' | sudo tee /etc/apt/apt.conf.d/99-jaunt-ci
+      - run: if [ -f scripts/apt_prefetch.sh ]; then bash scripts/apt_prefetch.sh --playwright; else echo 'Not in this source'; fi
+      - run: python -m playwright install --with-deps chromium
+      # nft, miniupnpd for the bench's router and coturn for its TURN server (stage 4) only: never started
+      # as services on the runner's own network (policy-rc.d refuses every service start during the install).
+      - name: Network tools for the bench
+        run: |
+          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d >/dev/null
+          sudo chmod 755 /usr/sbin/policy-rc.d
+          if [ -f scripts/apt_prefetch.sh ]; then bash scripts/apt_prefetch.sh nftables miniupnpd-nftables libnss3-tools coturn; fi
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends nftables miniupnpd-nftables libnss3-tools coturn
+          sudo rm -f /usr/sbin/policy-rc.d
+          if systemctl is-active --quiet miniupnpd; then sudo systemctl stop miniupnpd; fi
+          if systemctl is-active --quiet coturn; then sudo systemctl stop coturn; fi
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor; the bench needs one
+      # (it runs unprivileged inside it, as on a workstation).
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: if [ -f tests/net_bench.py ]; then python tests/net_bench.py; else echo 'Not in this source'; fi
+        env:
+          JAUNT_NETBENCH_REQUIRED: '1'
+          JAUNT_NETBENCH_COTURN: required
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+      # The link through a stop of the host, then on each kind of network, for the native client (its probe) and the page: parts of about
+      # a minute, each in namespaces of its own, three at once.
+      - run: if [ -f tests/link_matrix.py ]; then cargo build --locked --message-format short -p jaunt-link --example probe; else echo 'Not in this source'; fi
+      - run: if [ -f tests/link_stall_e2e.py ]; then python tests/link_stall_e2e.py; else echo 'Not in this source'; fi
+        env:
+          JAUNT_NETBENCH_REQUIRED: '1'
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+      - run: if [ -f tests/link_matrix.py ]; then python tests/link_matrix.py; else echo 'Not in this source'; fi
+        env:
+          JAUNT_NETBENCH_REQUIRED: '1'
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+      # Electron downloads its binary on first start; the bench starts the app inside a network namespace that has no
+      # route to the internet, so fetch it here first.
+      - run: node node_modules/electron/install.js
+      # A phone on a mobile network: fetches of every kind (gzip with a Content-Length, Range, 16 MB files) over a link that is
+      # cut for 12 s (a cell handover) all succeed. It shapes the link with tc in a user and network namespace, like the bench above.
+      - run: if [ -f tests/web_bench.py ]; then JAUNT_BENCH_STRESS=2 xvfb-run -a -s "-screen 0 1280x1024x24" python tests/web_bench.py; else echo 'Not in this source'; fi
+        timeout-minutes: 10
+        env:
+          JAUNT_BENCH_REQUIRED: '1'
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+      # The e2e suites this change adds or edits, repeated under load (scripts/flake_gate.py): the same
+      # environment as their normal run above. The step runs only when the plan names this job (an empty
+      # output, from a source whose plan script predates the gate, or `{}`, names none: fromJSON of an empty
+      # string is an error that fails the job).
       - name: Flake gate for the suites this change adds or edits
         if: contains(needs.plan.outputs.flake_e2e, '"network_bench":')
         env:
           SUITES: ${{ join(fromJSON(needs.plan.outputs.flake_e2e)['network_bench'], ' ') }}
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
         run: if [ -f scripts/flake_gate.py ] && [ -n "$SUITES" ]; then python scripts/flake_gate.py run $SUITES; fi
   browser-and-relay:
     # The real browser, desktop and installer suites, in four groups on four runners at once: in one
