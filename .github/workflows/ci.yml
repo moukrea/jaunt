@@ -12,7 +12,7 @@ name: CI
 # 2 and 3", ops-0020): sha is jaunt's base, the commit nebul-src's products.toml names at the candidate, and the run is titled
 # "Nebul <candidate> on <base>", which nebul-src's scripts/nebul_version.py `passes` reads and the release queue never does. Each job's
 # fetch step puts the candidate in (NEBUL_CANDIDATE, check_public_ops.NEBUL_FETCH_PASS); the plan runs the jobs that build or test
-# the crates (rust-host, desktop-agent, client-link, conformance, rust-build, rust-e2e, rust-desktop-e2e, app, app-platforms), their
+# the crates (rust-host, desktop-agent, client-link, the conformance jobs, rust-build, rust-e2e, rust-desktop-e2e, app, app-platforms), their
 # test steps run again on the base when they fail on the candidate (NEBUL_RETRY), and the job `verdict` says whether the pass is green:
 #   gh workflow run ci.yml --repo moukrea/jaunt -f sha=<base> -f nebul=<candidate>
 run-name: ${{ inputs.nebul != '' && format('Nebul {0} on {1}', inputs.nebul, inputs.sha) || format('CI {0} {1}{2}', inputs.kind, inputs.sha, inputs.kind == 'hotfix' && format(' over {0}', inputs.base) || '') }}
@@ -85,7 +85,8 @@ jobs:
     outputs:
       host_matrix: ${{ steps.reuse.outputs.host_matrix || steps.plan.outputs.host_matrix }}
       groups: ${{ steps.reuse.outputs.groups || steps.plan.outputs.groups }}
-      shells: ${{ steps.reuse.outputs.shells || steps.plan.outputs.shells }}
+      rust_groups: ${{ steps.reuse.outputs.rust_groups || steps.plan.outputs.rust_groups }}
+      rust_desktop: ${{ steps.reuse.outputs.rust_desktop || steps.plan.outputs.rust_desktop }}
       direct_tls: ${{ steps.reuse.outputs.direct_tls || steps.plan.outputs.direct_tls }}
       fedora: ${{ steps.reuse.outputs.fedora || steps.plan.outputs.fedora }}
       windows: ${{ steps.reuse.outputs.windows || steps.plan.outputs.windows }}
@@ -98,7 +99,6 @@ jobs:
       rust_host: ${{ steps.reuse.outputs.rust_host || steps.plan.outputs.rust_host }}
       conformance: ${{ steps.reuse.outputs.conformance || steps.plan.outputs.conformance }}
       parity: ${{ steps.reuse.outputs.parity || steps.plan.outputs.parity }}
-      rust_e2e: ${{ steps.reuse.outputs.rust_e2e || steps.plan.outputs.rust_e2e }}
       flake_tests: ${{ steps.plan.outputs.flake_tests }}
       flake_shards: ${{ steps.plan.outputs.flake_shards }}
       flake_suites: ${{ steps.plan.outputs.flake_suites }}
@@ -159,6 +159,12 @@ jobs:
           # left). Computed here from flake_tests, so that a source of any age gets it. tests/test_ci_plan.py runs this program.
           FLAKE_TESTS=$(sed -n 's/^flake_tests=//p' "$PLAN")
           echo "flake_shards=$(jq -n -c --arg tests "$FLAKE_TESTS" '[$tests | split(" ")[] | select(length > 0)] | group_by([split("::")[0], endswith("@fixture")]) | sort_by(-length) as $files | ([4, ($files | length)] | min) as $n | reduce $files[] as $f ([range($n) | []]; (map(length) | index(min)) as $j | .[$j] += $f) | to_entries | map({shard: "\(.key + 1)/\($n)", tests: (.value | join(" "))})')" >> "$GITHUB_OUTPUT"
+          # The browser suites on the host: one `rust-e2e` leg per browser group the change reaches, and `shells`; every leg where the Rust
+          # host, the harness or the runner changed (rust_e2e). The remote desktop's end-to-end suites (rust_desktop): there too, and
+          # where the desktop agent changed. Computed here, so that a source of any age gets them. tests/test_ci_plan.py runs this program.
+          planned() { sed -n "s/^$1=//p" "$PLAN"; }
+          echo "rust_groups=$(jq -n -c --argjson groups "$(planned groups)" --arg shells "$(planned shells)" --arg all "$(planned rust_e2e)" 'if $all == "true" then ["terminal", "rich", "agents", "lifecycle", "shells"] else $groups + (if $shells == "true" then ["shells"] else [] end) end')" >> "$GITHUB_OUTPUT"
+          if [ "$(planned rust_e2e)" = true ] || [ "$(planned desktop_agent)" = true ]; then echo rust_desktop=true; else echo rust_desktop=false; fi >> "$GITHUB_OUTPUT"
           cat "$PLAN"
       # A `CI main` run does not repeat what a `CI pr` run of this repository already proved on the same files.
       # Reused only: a job (or matrix leg) that succeeded in a workflow_dispatch run of this repository named
@@ -175,6 +181,7 @@ jobs:
           WORKFLOW_SHA: ${{ github.sha }}
           MATRIX: ${{ steps.plan.outputs.host_matrix }}
           GROUPS_JSON: ${{ steps.plan.outputs.groups }}
+          RUST_GROUPS_JSON: ${{ steps.plan.outputs.rust_groups }}
         run: |
           python3 - <<'PY'
           import json, os, re, subprocess
@@ -191,6 +198,7 @@ jobs:
                   out.write(f'{key}={value}\n')
           all_legs = json.loads(os.environ['MATRIX'])
           all_groups = json.loads(os.environ['GROUPS_JSON'])
+          all_rust = json.loads(os.environ['RUST_GROUPS_JSON'])
           blob = lambda ref: gh(f'repos/{repo}/contents/.github/workflows/ci.yml?ref={ref}')['sha']
           tree = git('rev-parse', sha + '^{tree}')
           me = blob(os.environ['WORKFLOW_SHA'])
@@ -209,12 +217,12 @@ jobs:
                           ok[job['name']] = run['id']
           agent = ['desktop-agent (ubuntu-24.04, linux-x86_64, screens)', 'desktop-agent (ubuntu-24.04, linux-x86_64, web)',
                    'desktop-agent (ubuntu-24.04-arm, linux-aarch64)', 'desktop-agent (windows-latest, windows-x86_64)']
-          whole = {'shells': ['browser-shells'], 'direct_tls': ['direct-tls'], 'fedora': ['installer-fedora (43)', 'installer-fedora (44)'],
+          whole = {'direct_tls': ['direct-tls'], 'fedora': ['installer-fedora (43)', 'installer-fedora (44)'],
                    'windows': ['windows'], 'desktop_agent': agent, 'network_bench': ['network-bench'], 'android': ['android-build'],
                    'client_link': ['client-link'], 'app': ['app'],
                    'app_package': ['app-package (linux)', 'app-package (windows)'],
-                   'rust_host': ['rust-host (linux-x86_64)', 'rust-host (linux-aarch64)', 'rust-host (windows-x86_64)'], 'conformance': ['conformance', 'conformance-rust', 'conformance-desktop'],
-                   'rust_e2e': ['rust-build', *[f'rust-e2e ({g})' for g in ('terminal', 'rich', 'agents', 'lifecycle', 'shells')], 'rust-desktop-e2e']}
+                   'rust_host': ['rust-host (linux-x86_64)', 'rust-host (linux-aarch64)', 'rust-host (windows-x86_64)'], 'conformance': ['conformance-rust', 'conformance-desktop'],
+                   'rust_desktop': ['rust-desktop-e2e']}
           reused = {}
           flags = {key: 'false' if all(n in ok for n in names) else 'true' for key, names in whole.items()}
           for key, names in whole.items():
@@ -222,10 +230,12 @@ jobs:
                   reused[key] = sorted({ok[n] for n in names if n in ok})
           legs = [leg for leg in all_legs if f"host ({leg['os']}, {leg['python']})" not in ok]
           groups = [g for g in all_groups if f'browser-and-relay ({g})' not in ok]
-          emit(host_matrix=json.dumps(legs, separators=(',', ':')), groups=json.dumps(groups, separators=(',', ':')), **flags)
+          rust = [g for g in all_rust if f'rust-e2e ({g})' not in ok]
+          emit(host_matrix=json.dumps(legs, separators=(',', ':')), groups=json.dumps(groups, separators=(',', ':')),
+               rust_groups=json.dumps(rust, separators=(',', ':')), **flags)
           lines = ['### Reused from `CI pr` runs on the same files', '']
-          lines += [f'- {name}: run {ok[name]}' for name in sorted(ok) if name.startswith(('host (', 'browser-and-relay (')) and
-                    (name in {f"host ({l['os']}, {l['python']})" for l in all_legs} or name in {f'browser-and-relay ({g})' for g in all_groups})]
+          lines += [f'- {name}: run {ok[name]}' for name in sorted(ok) if name in {f"host ({l['os']}, {l['python']})" for l in all_legs} or
+                    name in {f'browser-and-relay ({g})' for g in all_groups} or name in {f'rust-e2e ({g})' for g in all_rust}]
           lines += [f'- {key}: run {", ".join(map(str, runs))}' for key, runs in reused.items()]
           lines.append(f'Tree {tree}; this workflow file {me}.' if tree else 'No tree for this commit: nothing reused.')
           summary.write('\n'.join(lines) + '\n')
@@ -331,7 +341,7 @@ jobs:
   # -f pr=<number>. Bringing it back is docs/DEPLOYMENT.md "macOS is not required".
   test:
     runs-on: ubuntu-latest
-    needs: [plan, host, flake, flake-e2e, android-build, android-emulator, browser-and-relay, browser-shells, direct-tls, installer-fedora, windows, desktop-agent, network-bench, client-link, app, app-package, rust-host, conformance, conformance-rust, conformance-desktop, rust-build, rust-e2e, rust-desktop-e2e]
+    needs: [plan, host, flake, flake-e2e, android-build, android-emulator, browser-and-relay, direct-tls, installer-fedora, windows, desktop-agent, network-bench, client-link, app, app-package, rust-host, conformance-rust, conformance-desktop, rust-build, rust-e2e, rust-desktop-e2e]
     if: always()
     permissions: {}
     steps:
@@ -352,8 +362,6 @@ jobs:
           WINDOWS_PLANNED: ${{ needs.plan.outputs.windows }}
           DESKTOP_AGENT_RESULT: ${{ needs.desktop-agent.result }}
           DESKTOP_AGENT_PLANNED: ${{ needs.plan.outputs.desktop_agent }}
-          BROWSER_SHELLS_RESULT: ${{ needs.browser-shells.result }}
-          BROWSER_SHELLS_PLANNED: ${{ needs.plan.outputs.shells }}
           DIRECT_TLS_RESULT: ${{ needs.direct-tls.result }}
           DIRECT_TLS_PLANNED: ${{ needs.plan.outputs.direct_tls }}
           NETWORK_BENCH_RESULT: ${{ needs.network-bench.result }}
@@ -369,14 +377,15 @@ jobs:
           APP_PACKAGE_PLANNED: ${{ needs.plan.outputs.app_package }}
           RUST_HOST_RESULT: ${{ needs.rust-host.result }}
           RUST_HOST_PLANNED: ${{ needs.plan.outputs.rust_host }}
-          CONFORMANCE_RESULT: ${{ needs.conformance.result }}
           CONFORMANCE_PLANNED: ${{ needs.plan.outputs.conformance }}
           CONFORMANCE_RUST_RESULT: ${{ needs.conformance-rust.result }}
           CONFORMANCE_DESKTOP_RESULT: ${{ needs.conformance-desktop.result }}
           RUST_BUILD_RESULT: ${{ needs.rust-build.result }}
+          RUST_BUILD_PLANNED: ${{ needs.plan.outputs.rust_groups != '[]' || needs.plan.outputs.rust_desktop == 'true' || needs.plan.outputs.app == 'true' }}
           RUST_E2E_RESULT: ${{ needs.rust-e2e.result }}
+          RUST_E2E_PLANNED: ${{ needs.plan.outputs.rust_groups != '[]' }}
           RUST_DESKTOP_E2E_RESULT: ${{ needs.rust-desktop-e2e.result }}
-          RUST_E2E_PLANNED: ${{ needs.plan.outputs.rust_e2e }}
+          RUST_DESKTOP_E2E_PLANNED: ${{ needs.plan.outputs.rust_desktop }}
         run: |
           # No job of this workflow runs on macOS (ci-macos.yml does, by hand only), so every planned job is required.
           # A job the plan left out is skipped; one it asked for must have succeeded (a skipped one
@@ -390,7 +399,6 @@ jobs:
           check installer-fedora "$FEDORA_RESULT" "$FEDORA_PLANNED"
           check windows "$WINDOWS_RESULT" "$WINDOWS_PLANNED"
           check desktop-agent "$DESKTOP_AGENT_RESULT" "$DESKTOP_AGENT_PLANNED"
-          check browser-shells "$BROWSER_SHELLS_RESULT" "$BROWSER_SHELLS_PLANNED"
           check direct-tls "$DIRECT_TLS_RESULT" "$DIRECT_TLS_PLANNED"
           check network-bench "$NETWORK_BENCH_RESULT" "$NETWORK_BENCH_PLANNED"
           check android-build "$ANDROID_RESULT" "$ANDROID_PLANNED"
@@ -399,14 +407,13 @@ jobs:
           check app "$APP_RESULT" "$APP_PLANNED"
           check app-package "$APP_PACKAGE_RESULT" "$APP_PACKAGE_PLANNED"
           check rust-host "$RUST_HOST_RESULT" "$RUST_HOST_PLANNED"
-          check conformance "$CONFORMANCE_RESULT" "$CONFORMANCE_PLANNED"
           check conformance-rust "$CONFORMANCE_RUST_RESULT" "$CONFORMANCE_PLANNED"
           check conformance-desktop "$CONFORMANCE_DESKTOP_RESULT" "$CONFORMANCE_PLANNED"
-          # The browser suites on the Rust host: a suite listed `required` in parity/rust_e2e.toml fails its leg, and a leg that is red, or
+          # The browser suites, on the Rust host: a suite listed `required` in parity/rust_e2e.toml fails its leg, and a leg that is red, or
           # never started because its build failed, fails here (the reporting suites only show in the leg's table).
-          check rust-build "$RUST_BUILD_RESULT" "$RUST_E2E_PLANNED"
+          check rust-build "$RUST_BUILD_RESULT" "$RUST_BUILD_PLANNED"
           check rust-e2e "$RUST_E2E_RESULT" "$RUST_E2E_PLANNED"
-          check rust-desktop-e2e "$RUST_DESKTOP_E2E_RESULT" "$RUST_E2E_PLANNED"
+          check rust-desktop-e2e "$RUST_DESKTOP_E2E_RESULT" "$RUST_DESKTOP_E2E_PLANNED"
           # (the parity job below is the Rust track's bookkeeping: reported, never waited for)
   # A green "CI main <sha>" starts the release queue itself: GitHub starts no workflow_run for a CI
   # run that the queue dispatched with GITHUB_TOKEN, while a workflow_dispatch it may trigger. (A run
@@ -558,8 +565,8 @@ jobs:
       # xvfb-run) fetch it here first, so that a start under load does not wait for the network. The others skip the download.
       - run: if [ -f node_modules/electron/install.js ]; then node node_modules/electron/install.js; fi
         if: contains(matrix.suite, 'desktop') || matrix.suite == 'shared_workspace_e2e' || matrix.suite == 'pwa_e2e'
-      # The gate builds what a suite needs first (scripts/flake_gate.py PREPARE: the Rust host for the suites that skip without it): the
-      # shared crates first.
+      # The gate builds what a suite needs first (scripts/flake_gate.py: the Rust host for a suite that starts a host, once): the shared
+      # crates first.
       - name: The shared crates (nebul-src), then its key forgotten
         shell: bash
         env:
@@ -1218,7 +1225,8 @@ jobs:
         with:
           python-version: '3.13'
       - run: pip install -e . -r requirements-dev.txt
-      - run: pytest -q -rA tests/test_windows.py tests/test_screen.py tests/test_termstate.py tests/test_direct.py
+      # The desktop app's scripts for addresses without :4443, by PowerShell's own parser. (The Rust host's Windows tests are rust-host's.)
+      - run: pytest -q -rA tests/test_desktop_web_system.py
         timeout-minutes: 10
       # The Rust host, its launcher and the emulator library for windows-x86_64, as the release's Windows leg builds them
       # (scripts/rust_release.sh): install.ps1's Rust leg installs these. A source without the script runs the Python legs only.
@@ -1383,106 +1391,12 @@ jobs:
               tests/test_ci_merge.py::test_the_list_holds_what_the_planner_and_the_tree_say_only_those_platforms_run \
               tests/test_nebul_pin.py::test_the_launcher_resolves_to_the_standard_library_only
           fi
-  # The conformance suites (tests/conformance/, docs/RUST_HOST.md "Test strategy"): black-box checks of the host under test
-  # (jaunt_HOST_CMD; the Python host here, the Rust host's leg comes with it) through the real relay Worker under workerd
-  # (invitation-only, as it ships) and the Rust probe (client/link/examples/probe.rs) as the client: handshake, pairing, principals and
-  # the machine.info schema. Planned where the host, the relay, the probe or the suites change (scripts/ci_plan.py); a source
-  # without the suites passes at once.
-  # The native probe comes from `rust-build` when this run builds it (a run that plans the Rust end-to-end suites and this one: every full
-  # run), and is built here when it does not (a change that plans only this job: `rust-build` is skipped, and nothing else is different).
-  conformance:
-    needs: [guard, plan, rust-build]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.conformance == 'true' && needs.rust-build.result != 'failure' }}
-    timeout-minutes: 30
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    env:
-      RUSTUP_TOOLCHAIN: '1.91.1'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: ${{ vars.JAUNT_SOURCE_REPO }}
-          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
-          ref: ${{ inputs.sha }}
-          persist-credentials: false
-      - name: The shared crates (nebul-src), then its key forgotten
-        shell: bash
-        env:
-          NEBUL_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
-        run: |
-          set -euo pipefail
-          locks=()
-          for lock in Cargo.lock app/Cargo.lock; do
-            if [ -f "$lock" ] && grep -q '^source = "git+https://github.com/moukrea/nebul-src' "$lock"; then locks+=("$lock"); fi
-          done
-          [ ${#locks[@]} -gt 0 ] || { echo 'This source holds its crates: nothing to fetch'; exit 0; }
-          [ -n "$NEBUL_KEY" ] || { echo '::error::NEBUL_SRC_READ_KEY is missing (a read-only deploy key of moukrea/nebul-src)'; exit 1; }
-          env -u RUSTUP_TOOLCHAIN cargo --version > /dev/null || { echo '::error::No default Rust toolchain on this runner: the fetch runs cargo before the job installs its own'; exit 1; }
-          tmp=$RUNNER_TEMP; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$tmp"); fi
-          key="$tmp/nebul_src"
-          trap 'rm -f "$key"' EXIT
-          (umask 077 && printf '%s\n' "$NEBUL_KEY" > "$key")
-          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
-          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$tmp/known_hosts"
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
-          export CARGO_NET_GIT_FETCH_WITH_CLI=true
-          for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
-          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
-            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
-            py=python3; native() { printf '%s\n' "$1"; }
-            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
-            mirror="$tmp/nebul-src.git"
-            git init -q --bare "$mirror"
-            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
-            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
-            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
-            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
-            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
-            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
-            rm -f "$key"
-            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
-            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
-            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
-            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
-          fi
-      - id: suite
-        run: if [ -f tests/conformance/support.py ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No conformance suites in this source'; fi
-      - if: steps.suite.outputs.present == 'true'
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.13'
-      - if: steps.suite.outputs.present == 'true'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '22'
-      - if: steps.suite.outputs.present == 'true'
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - if: steps.suite.outputs.present == 'true'
-        run: pip install -e . -r requirements-dev.txt
-      - if: steps.suite.outputs.present == 'true'
-        run: npm ci
-      - if: steps.suite.outputs.present == 'true'
-        run: npm run prepare-web
-      - if: steps.suite.outputs.present == 'true' && needs.rust-build.result == 'success'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true   # plumbing: the probe is built here when the artifact did not come
-        with:
-          name: conformance-probe
-          path: target/debug/examples
-      - if: steps.suite.outputs.present == 'true'
-        run: |
-          if [ -s target/debug/examples/probe ]; then chmod +x target/debug/examples/probe; else cargo build --locked --message-format short -p jaunt-link --example probe; fi
-      - name: The Python host
-        if: steps.suite.outputs.present == 'true'
-        env:
-          JAUNT_LINK_PROBE: ${{ github.workspace }}/target/debug/examples/probe
-          jaunt_E2E_RELAY: workerd
-        run: python -m pytest -q -o python_files='conformance_*.py' -m 'not desktop' tests/conformance
-  # The Rust host's leg of the conformance suites (docs/RUST_HOST.md "Conformance"), a job of its own: the two legs together took longer than
-  # the 30 minutes of one job (measured on run 42954216569: set-up 3 min, the Python host 13.4 min, the Rust build 2.3 min, then the Rust host's
-  # 21 % slices at 3.0, 1.8 and 5.5 minutes: about 36 minutes; 18.8 minutes for the Rust leg alone on a quiet workstation). Reporting, as before:
-  # its step fails nothing; the job is in the `test` gate (it must have run when planned) with `conformance`, the Python host's leg.
+  # The conformance suites (tests/conformance/, docs/RUST_HOST.md "Conformance"): black-box checks of the Rust host (jaunt_HOST_CMD) through
+  # the real relay Worker under workerd (invitation-only, as it ships) and the Rust probe (client/link/examples/probe.rs) as the client:
+  # handshake, pairing, principals, the machine.info schema and the rest. Planned where the host, the relay, the probe or the suites
+  # change (scripts/ci_plan.py); a source without the suites passes at once. The checks marked `desktop` are conformance-desktop's. The job
+  # is in the `test` gate: a red check fails the run, so the change is not merged, and nothing is published from it
+  # (scripts/channel_release.py reads this job and its steps by name).
   conformance-rust:
     needs: [guard, plan]
     if: needs.plan.outputs.conformance == 'true'
@@ -1559,9 +1473,8 @@ jobs:
         run: npm run prepare-web
       - if: steps.suite.outputs.present == 'true'
         run: cargo build --locked --message-format short -p jaunt-link --example probe
-      # The Rust host's leg (docs/RUST_HOST.md "Conformance"): reporting, it fails nothing until its groups are made required. A
-      # check of a later milestone's surface is skipped there by its `needs` marker (parity/status.toml). Built on its own, after the
-      # probe, so that each keeps its own crypto backend.
+      # The Rust host (docs/RUST_HOST.md "Conformance"). A check of a later milestone's surface is skipped by its `needs` marker
+      # (parity/status.toml). Built on its own, after the probe, so that each keeps its own crypto backend.
       - id: rust
         if: steps.suite.outputs.present == 'true'
         run: if [ -f crates/jaunt-host/src/daemon.rs ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No Rust host in this source'; fi
@@ -1571,25 +1484,24 @@ jobs:
       # its tests/conformance know no jaunt_TEST_CLOCK.
       - if: steps.rust.outputs.present == 'true'
         run: if [ -f crates/jaunt-host/src/testclock.rs ]; then cargo build --locked --message-format short -p jaunt-host -p jaunt-launch -p jaunt-emulator --features jaunt-host/test-clock; else cargo build --locked --message-format short -p jaunt-host -p jaunt-launch -p jaunt-emulator; fi
-      - name: The Rust host (reporting)
+      - name: The Rust host
         id: rustsuite
         if: steps.rust.outputs.present == 'true'
-        continue-on-error: true   # the job is green whatever this step does; the publish guard reads this step and 'The Rust host passed' (scripts/channel_release.py)
         env:
           JAUNT_LINK_PROBE: ${{ github.workspace }}/target/debug/examples/probe
           jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
           jaunt_E2E_RELAY: workerd
           jaunt_TEST_CLOCK: approval=4,rules=3,link=15
         run: python -m pytest -q -rs --durations=25 -o python_files='conformance_*.py' -m 'not desktop' tests/conformance
-      # What `continue-on-error` hides: the job is green whatever the step above did. This step runs only when it succeeded (its `outcome`, not
-      # its `conclusion`), so that scripts/channel_release.py, which refuses an Experimental build without a Rust conformance that passed,
-      # reads a step that is there and succeeded only for a pass. Its name is that script's RUST_VERDICT.
+      # A green job is not yet a pass: a source without the suites or without the Rust host is green too. This step runs only when the suite ran
+      # and succeeded, and scripts/channel_release.py, which refuses an Experimental build without a Rust conformance that passed, reads it.
+      # Its name is that script's RUST_VERDICT, the step's above one of its RUST_STEPS.
       - name: The Rust host passed
         if: steps.rustsuite.outcome == 'success'
         run: echo 'The Rust conformance suite passed on this run.'
   # The remote desktop's conformance suite (the `desktop` marker, conformance_desktop.py: a stand-in desktop agent and devices on real direct
-  # links, about 3 minutes a leg on a workstation) is a job of its own, so that `conformance` stays well under its timeout: the same
-  # steps, the same planning (the `conformance` flag), the same two legs, the Python host and the Rust host, both required.
+  # links, about 3 minutes on a workstation) is a job of its own, so that `conformance-rust` stays under its timeout: the same planning (the
+  # `conformance` flag), the Rust host too, required.
   conformance-desktop:
     needs: [guard, plan, rust-build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.conformance == 'true' && needs.rust-build.result != 'failure' }}
@@ -1664,6 +1576,8 @@ jobs:
         run: npm ci
       - if: steps.suite.outputs.present == 'true'
         run: npm run prepare-web
+      # The native probe comes from `rust-build` when this run builds it, and is built here when it does not (a change that plans only the
+      # conformance jobs, or an artifact that did not come).
       - if: steps.suite.outputs.present == 'true' && needs.rust-build.result == 'success'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         continue-on-error: true   # plumbing: the probe is built here when the artifact did not come
@@ -1673,12 +1587,6 @@ jobs:
       - if: steps.suite.outputs.present == 'true'
         run: |
           if [ -s target/debug/examples/probe ]; then chmod +x target/debug/examples/probe; else cargo build --locked --message-format short -p jaunt-link --example probe; fi
-      - name: The Python host
-        if: steps.suite.outputs.present == 'true'
-        env:
-          JAUNT_LINK_PROBE: ${{ github.workspace }}/target/debug/examples/probe
-          jaunt_E2E_RELAY: workerd
-        run: python -m pytest -q -o python_files='conformance_*.py' -m desktop tests/conformance
       - id: rust
         if: steps.suite.outputs.present == 'true'
         run: if [ -f crates/jaunt-host/src/daemon.rs ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No Rust host in this source'; fi
@@ -1703,14 +1611,15 @@ jobs:
           jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
           jaunt_E2E_RELAY: workerd
         run: python -m pytest -q -rs -o python_files='conformance_*.py' -m desktop tests/conformance
-  # The browser suites against the Rust host (docs/RUST_HOST.md "CI"): the groups of browser-and-relay that start a host
-  # (tests/browser_e2e.py's Harness, scripts/ci_rust_e2e.py) with `jaunt_HOST_CMD` naming the Rust host, which `rust-build` builds once for
-  # all five legs. In the `test` gate (with `rust-build`): a suite listed `required` in parity/rust_e2e.toml fails its leg, a red leg fails the
-  # gate, the others only show in the leg's summary table. Planned where the Rust host or the harness change
-  # (scripts/ci_plan.py `rust_e2e`) and on every `CI main`; a source without the runner passes at once.
+  # The browser suites (docs/RUST_HOST.md "CI"): every suite of the browser groups and of `shells` that starts a host (tests/browser_e2e.py's
+  # Harness, scripts/ci_rust_e2e.py), with `jaunt_HOST_CMD` naming the Rust host, which `rust-build` builds once for all the legs and for
+  # the jobs that take its artifact. In the `test` gate (with `rust-build`): a suite listed `required` in parity/rust_e2e.toml fails its
+  # leg, a red leg fails the gate, the others only show in the leg's summary table. The legs are the groups the change reaches, all five
+  # where the Rust host, the harness or the runner changed (the plan's `rust_groups`) and on every `CI main`; a source without the runner
+  # passes at once.
   rust-build:
     needs: [guard, plan]
-    if: needs.plan.outputs.rust_e2e == 'true'
+    if: needs.plan.outputs.rust_groups != '[]' || needs.plan.outputs.rust_desktop == 'true' || needs.plan.outputs.app == 'true'
     timeout-minutes: 30
     runs-on: ubuntu-24.04
     permissions:
@@ -1769,8 +1678,8 @@ jobs:
       - if: steps.rust.outputs.present == 'true'
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       # The conformance jobs' native probe, built once here when this run plans them (before the host, in its own build, as each of them
-      # always did: the probe and the host keep their own crypto backend) and handed to the two jobs that wait for this one. The third,
-      # `conformance-rust`, is the longest of the run and builds its own: waiting for this job would put it behind the longest chain.
+      # always did: the probe and the host keep their own crypto backend) and handed to conformance-desktop, which waits for this one.
+      # `conformance-rust` is the longest of the run and builds its own: waiting for this job would put it behind the longest chain.
       - id: probe
         if: steps.rust.outputs.present == 'true' && needs.plan.outputs.conformance == 'true'
         run: |
@@ -1799,13 +1708,13 @@ jobs:
           retention-days: 1
   rust-e2e:
     needs: [guard, plan, rust-build]
-    if: needs.plan.outputs.rust_e2e == 'true' && needs.rust-build.result == 'success'
+    if: needs.plan.outputs.rust_groups != '[]' && needs.rust-build.result == 'success'
     name: rust-e2e (${{ matrix.group }})
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        group: [terminal, rich, agents, lifecycle, shells]
+        group: ${{ fromJSON(needs.plan.outputs.rust_groups) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1849,6 +1758,18 @@ jobs:
         run: |
           chmod +x target/debug/jaunt target/debug/jaunt-launch
           if [ -f scripts/ci_rust_e2e.py ]; then python scripts/ci_rust_e2e.py "$GROUP" --host target/debug/jaunt; fi
+      # The terminal suite once more with the relay Worker itself (workerd) in place of the harness's relay.
+      - if: steps.runner.outputs.present == 'true' && matrix.group == 'lifecycle'
+        env:
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+          jaunt_E2E_RELAY: workerd
+        run: python tests/browser_e2e.py
+      # Throughput of the web channel (a large file, many files, many small requests) with floors well under what it gives.
+      - if: steps.runner.outputs.present == 'true' && matrix.group == 'lifecycle'
+        env:
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+        run: if [ -f tests/web_bench.py ]; then xvfb-run -a -s "-screen 0 1280x1024x24" python tests/web_bench.py; else echo 'Not in this source'; fi
+        timeout-minutes: 10   # the bench bounds its own waits (480 s); a step that stops must not hold the job to its limit
       # What a failed browser suite leaves for reading (the harness's test-results folder: screenshots, and the diagnostic files a suite writes
       # before it re-raises, such as rich-plans-diagnostic.json).
       - if: failure()
@@ -1892,15 +1813,16 @@ jobs:
         run: if [ -f scripts/parity_inventory.py ]; then python scripts/parity_inventory.py --report --summary "$GITHUB_STEP_SUMMARY"; fi
   # The remote desktop's end-to-end suites with the real desktop agent (tests/desktop_e2e.py, desktop_gnome_lock_e2e.py (a private headless
   # GNOME: unlocked it plays; a stand-in for GNOME's refusal while locked: the host's plain words), desktop_control_e2e.py,
-  # desktop_resolution_e2e.py and desktop_load_e2e.py: Google Chrome, a private Xvfb, a GTK window, the agent built as in app_desktop_e2e;
-  # then desktop_cloud_e2e.py, which only a Rust host can run),
-  # against the Rust host (`jaunt_HOST_CMD`, built once by `rust-build`). The Python host runs the same four in agent/desktop/ci.sh
-  # (job desktop-agent, part web). In the `test` gate: every suite runs, then a red one fails the job; each suite's verdict, seconds and
-  # PASS/FAIL lines go to the run's summary, its output to the artifact. web_desktop_e2e is rust-e2e's (group lifecycle). The load suite
-  # is the one that needs a quiet machine (four Chrome instances and the agent at once): this runner is where it is judged.
+  # desktop_resolution_e2e.py, desktop_permissions_e2e.py (macOS's permissions guided from the device, the Mac played by a stand-in) and
+  # desktop_load_e2e.py: Google Chrome, a private Xvfb, a GTK window, the agent built as in app_desktop_e2e; then desktop_cloud_e2e.py and
+  # the network bench's desktop-reconnect), against the Rust host (`jaunt_HOST_CMD`, built once by `rust-build`). Planned where the Rust
+  # host, the harness or the desktop agent changed (the plan's `rust_desktop`). In the `test` gate: every suite runs, then a red one fails
+  # the job; each suite's verdict, seconds and PASS/FAIL lines go to the run's summary, its output to the artifact. web_desktop_e2e is
+  # rust-e2e's (group lifecycle). The load suite is the one that needs a quiet machine (four Chrome instances and the agent at once): this
+  # runner is where it is judged.
   rust-desktop-e2e:
     needs: [guard, plan, rust-build]
-    if: needs.plan.outputs.rust_e2e == 'true' && needs.rust-build.result == 'success'
+    if: needs.plan.outputs.rust_desktop == 'true' && needs.rust-build.result == 'success'
     timeout-minutes: 60
     runs-on: ubuntu-24.04
     permissions:
@@ -1997,7 +1919,7 @@ jobs:
             echo '|---|---|---|'
           } >> "$GITHUB_STEP_SUMMARY"
           failed=0   # every suite runs, then a red one fails the job
-          for suite in desktop_e2e desktop_gnome_lock_e2e desktop_control_e2e desktop_resolution_e2e desktop_load_e2e; do
+          for suite in desktop_e2e desktop_gnome_lock_e2e desktop_control_e2e desktop_resolution_e2e desktop_permissions_e2e desktop_load_e2e; do
             if [ -f "tests/$suite.py" ]; then
               began=$SECONDS
               if timeout -k 15 900 python "tests/$suite.py" > "dist/rust-desktop/$suite.txt" 2>&1; then result=passed; else result=failed; failed=1; fi
@@ -2028,6 +1950,43 @@ jobs:
           grep -E '^(PASS|FAIL|SKIP)' "$out" | cut -c1-400 || tail -n 5 "$out"
           echo "| desktop_cloud_e2e | $result | $((SECONDS - began)) |" >> "$GITHUB_STEP_SUMMARY"
           [ "$result" = passed ]
+      # A view whose path dies reconnects by itself on another stage (docs/DESKTOP.md "Reconnecting"): the network bench's namespaces
+      # (tests/net_bench.py, a scenario named only here, where the agent and Google Chrome are), the phone's UDP cut mid-stream, the view back
+      # through the host's TLS TURN server. miniupnpd for the bench's router only, never started as a service here.
+      - if: steps.runner.outputs.present == 'true'
+        run: |
+          { [ -f tests/net_bench.py ] && grep -q desktop-reconnect tests/net_bench.py; } || { echo 'Not in this source'; exit 0; }
+          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d > /dev/null
+          sudo chmod 755 /usr/sbin/policy-rc.d
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends nftables miniupnpd-nftables libnss3-tools
+          sudo rm -f /usr/sbin/policy-rc.d
+          if systemctl is-active --quiet miniupnpd; then sudo systemctl stop miniupnpd; fi
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 || true
+          npm rebuild workerd > /dev/null
+          out=dist/rust-desktop/desktop_reconnect.txt
+          export jaunt_HOST_CMD=$PWD/target/debug/jaunt jaunt_DESKTOP_AGENT=$PWD/target/release/jaunt-desktop-agent JAUNT_NETBENCH_REQUIRED=1
+          export jaunt_DESKTOP_OPENH264=$(python host/jaunt/openh264.py "$PWD/target/openh264") jaunt_CHROME=$(command -v google-chrome)
+          began=$SECONDS
+          if timeout -k 15 600 python tests/net_bench.py desktop-reconnect > "$out" 2>&1 && ! grep -q '^SKIP' "$out"; then result=passed; else result=failed; fi
+          echo "== net_bench desktop-reconnect: $result in $((SECONDS - began)) s"
+          grep -E '^(PASS|FAIL|SKIP)' "$out" | cut -c1-400 || tail -n 5 "$out"
+          echo "| net_bench desktop-reconnect | $result | $((SECONDS - began)) |" >> "$GITHUB_STEP_SUMMARY"
+          [ "$result" = passed ]
+      # A view whose host, agent or own path goes silent (tests/desktop_silence_e2e.py), in a network namespace of its own: what this host
+      # keeps past its channel. nft is there since the steps above.
+      - if: steps.runner.outputs.present == 'true'
+        run: |
+          [ -f tests/desktop_silence_e2e.py ] || { echo 'Not in this source'; exit 0; }
+          out=dist/rust-desktop/desktop_silence_e2e.txt
+          export jaunt_HOST_CMD=$PWD/target/debug/jaunt jaunt_DESKTOP_AGENT=$PWD/target/release/jaunt-desktop-agent
+          export jaunt_DESKTOP_OPENH264=$(python host/jaunt/openh264.py "$PWD/target/openh264") jaunt_CHROME=$(command -v google-chrome)
+          began=$SECONDS
+          if timeout -k 15 300 python tests/desktop_silence_e2e.py > "$out" 2>&1; then result=passed; else result=failed; fi
+          echo "== desktop_silence_e2e: $result in $((SECONDS - began)) s"
+          grep -E '^PASS' "$out" | cut -c1-400 || true
+          [ "$result" = passed ] || tail -n 40 "$out"
+          echo "| desktop_silence_e2e | $result | $((SECONDS - began)) |" >> "$GITHUB_STEP_SUMMARY"
+          [ "$result" = passed ]
       - if: always() && steps.runner.outputs.present == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -2035,61 +1994,6 @@ jobs:
           path: dist/rust-desktop/
           if-no-files-found: warn
           retention-days: 1
-  # The shell-list suites (tabs, names, background, limits, launch, sidebar): a job of their own, so
-  # browser-and-relay stays inside its timeout. Each runs only where the source has it.
-  browser-shells:
-    needs: [guard, plan]
-    if: needs.plan.outputs.shells == 'true'
-    timeout-minutes: 25
-    runs-on: ubuntu-latest
-    # Every suite that skips itself is listed in the summary; one that was asked for and did not run fails (scripts/ci_skips).
-    env:
-      PYTHONPATH: ${{ github.workspace }}/scripts/ci_skips
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: ${{ vars.JAUNT_SOURCE_REPO }}
-          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
-          ref: ${{ inputs.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.13'
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '22'
-      - run: pip install -e . -r requirements-dev.txt
-      - run: npm ci
-      - run: npm run prepare-web
-      # Ubuntu's mirror sometimes hands a large package out at 15-30 kB/s and apt waits for it (one Playwright
-      # install in eight took 5 to 16 minutes, October 2026): scripts/apt_prefetch.sh downloads the packages
-      # first, dropping a download below 300 kB/s for 8 s for the next mirror; apt then finds them in its archive.
-      - run: printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "5";\n' | sudo tee /etc/apt/apt.conf.d/99-jaunt-ci
-      - run: if [ -f scripts/apt_prefetch.sh ]; then bash scripts/apt_prefetch.sh --playwright; else echo 'Not in this source'; fi
-      - run: python -m playwright install --with-deps chromium
-      - run: if [ -f tests/limits_e2e.py ]; then python tests/limits_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/launch_e2e.py ]; then python tests/launch_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/tab_names_e2e.py ]; then python tests/tab_names_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/session_rename_e2e.py ]; then python tests/session_rename_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/background_e2e.py ]; then python tests/background_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/sidebar_tabs_e2e.py ]; then python tests/sidebar_tabs_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/sidebar_search_e2e.py ]; then python tests/sidebar_search_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/history_ui_e2e.py ]; then python tests/history_ui_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/history_machines_e2e.py ]; then python tests/history_machines_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/pair_all_e2e.py ]; then python tests/pair_all_e2e.py; else echo 'Not in this source'; fi
-      # The web channel (docs/PROTOCOL.md "Web channel"): the Web panel and streams over the direct link.
-      - run: if [ -f tests/web_e2e.py ]; then python tests/web_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/web_android_e2e.py ]; then python tests/web_android_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/web_guest_e2e.py ]; then python tests/web_guest_e2e.py; else echo 'Not in this source'; fi
-      # Public links: the relay Worker itself (workerd) serves the visitor's page; a visitor's Chromium gets the site over WebRTC.
-      - run: if [ -f tests/web_public_e2e.py ]; then python tests/web_public_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/web_invite_link_e2e.py ]; then python tests/web_invite_link_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/tab_switcher_e2e.py ]; then python tests/tab_switcher_e2e.py; else echo 'Not in this source'; fi
-      - run: if [ -f tests/explorer_views_e2e.py ]; then python tests/explorer_views_e2e.py; else echo 'Not in this source'; fi
-      # A folder dropped on the explorer (feedback #51): a real tree byte for byte, and the sentence for what cannot be read.
-      - run: if [ -f tests/folder_drop_e2e.py ]; then python tests/folder_drop_e2e.py; else echo 'Not in this source'; fi
   direct-tls:
     # Stage 3 of the direct connection cascade (docs/PROTOCOL.md "Direct link over TLS"): the relay's
     # certificate flow against Pebble (Let's Encrypt's test CA, pinned) with a fake Cloudflare DNS API,
@@ -2223,7 +2127,7 @@ jobs:
   client-link:
     # The native client link (client/link, docs/NATIVE_LINK.md; the Android app's link to a host): its Rust tests, then its
     # probe against the real host and a real relay (pairing, the direct link, a web stream, the relay as the fallback, the
-    # lock of the Links manager). The vectors the Python host makes for it run in `host` (tests/test_link_vectors.py).
+    # lock of the Links manager).
     # Planned when client/ or what it mirrors of the host's crypto and direct link changes (scripts/ci_plan.py).
     needs: [guard, plan, rust-build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.client_link == 'true' && needs.rust-build.result != 'failure' }}
@@ -2341,14 +2245,16 @@ jobs:
     # browser proxy (tests/app_web_e2e.py); the Electron app's desktop suites ported to it, its boundary, the keyboard and a
     # self-test without a driver (the app_*_e2e suites, on the app driver). Planned for app/, client/, web/ and what they mirror
     # (scripts/ci_plan.py); a commit without app/ passes at once. (Its flake gate's 40 minutes at most are in the limit.)
-    needs: [guard, plan]
-    if: needs.plan.outputs.app == 'true'
+    # The host its suites pair with is the Rust host `rust-build` built.
+    needs: [guard, plan, rust-build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.app == 'true' && needs.rust-build.result != 'failure' }}
     timeout-minutes: 120
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     env:
       RUSTUP_TOOLCHAIN: '1.91.1'
+      jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
       # Every suite that skips itself is listed in the summary; one that was asked for and did not run fails (scripts/ci_skips).
       PYTHONPATH: ${{ github.workspace }}/scripts/ci_skips
     steps:
@@ -2446,6 +2352,20 @@ jobs:
       - if: steps.crate.outputs.present == 'true'
         working-directory: app
         run: cargo build --locked --message-format short
+      # The host under test is the one people run (the Rust host): the build `rust-build` makes, taken from it when this run has it.
+      - if: steps.crate.outputs.present == 'true' && needs.rust-build.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true   # plumbing: the host is built here when the artifact did not come
+        with:
+          name: rust-host
+          path: target/debug
+      - if: steps.crate.outputs.present == 'true'
+        run: |
+          if [ -s target/debug/jaunt ] && [ -s target/debug/jaunt-launch ] && [ -s target/debug/libjaunt_emulator.so ]; then
+            chmod +x target/debug/jaunt target/debug/jaunt-launch
+          else
+            cargo build --locked --message-format short -p jaunt-host -p jaunt-launch -p jaunt-emulator
+          fi
       - if: steps.crate.outputs.present == 'true'
         run: if [ -f tests/app_e2e.py ]; then python tests/app_e2e.py; else echo 'Not in this source'; fi
       # The updater (a supervised update, the rollbacks of four broken builds, on a loopback mirror) and the move from the Electron
@@ -2946,12 +2866,11 @@ jobs:
           jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
         run: if [ -f scripts/flake_gate.py ] && [ -n "$SUITES" ]; then python scripts/flake_gate.py run $SUITES; fi
   browser-and-relay:
-    # The real browser, desktop and installer suites, in four groups on four runners at once: in one
-    # job they took 32 to 42 minutes (main runs of 2026-10-21 to 26), the critical path of the whole
-    # run. Each group took about 8 minutes of suites then (medians of those runs): terminal (the
-    # terminal, workspaces, the relay's own tests), rich (the rich view), agents (agents, artifacts,
-    # scale, Android), lifecycle (direct links, the host's lifecycle, the installer and its release). A
-    # suite added here goes to the group it belongs with; check the groups' times now and then.
+    # What starts no host, in the browser groups' four legs at once: terminal (the node tests, the relay's
+    # own tests), rich (the page's own view against a fake host), agents (an artifact's media, the Electron
+    # bridge), lifecycle (the release's build, the installer, the client's update, the move of an old host).
+    # The suites that start a host run in `rust-e2e`, on the Rust host (scripts/ci_rust_e2e.py). A suite
+    # added here goes to the group it belongs with (scripts/ci_plan.py SUITES).
     needs: [guard, plan]
     if: needs.plan.outputs.groups != '[]'
     timeout-minutes: 30
@@ -2994,240 +2913,36 @@ jobs:
       - run: printf 'Acquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::Retries "5";\n' | sudo tee /etc/apt/apt.conf.d/99-jaunt-ci
       - run: if [ -f scripts/apt_prefetch.sh ]; then bash scripts/apt_prefetch.sh --playwright; else echo 'Not in this source'; fi
       - run: python -m playwright install --with-deps chromium
-      - run: python tests/browser_e2e.py
-        if: matrix.group == 'terminal'
-      - run: xvfb-run -a -s "-screen 0 1280x1024x24" python tests/shared_workspace_e2e.py
-        if: matrix.group == 'terminal'
-      - run: xvfb-run -a -s "-screen 0 1280x1024x24" python tests/desktop_download_e2e.py
-        if: matrix.group == 'terminal'
-      - run: xvfb-run -a -s "-screen 0 1280x1024x24" python tests/desktop_artifacts_e2e.py
-        if: matrix.group == 'terminal'
-      - run: if [ -f tests/desktop_remote_e2e.py ]; then xvfb-run -a -s "-screen 0 1280x1024x24" python tests/desktop_remote_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'terminal'
-      - run: if [ -f tests/client_only_e2e.py ]; then xvfb-run -a -s "-screen 0 1280x1024x24" python tests/client_only_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'terminal'
-      - run: python tests/feedback_e2e.py
-        if: matrix.group == 'terminal'
-      - run: if [ -f tests/feedback_ui_e2e.py ]; then python tests/feedback_ui_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'terminal'
-      - run: python tests/terminal_render_e2e.py
-        if: matrix.group == 'terminal'
-      - run: if [ -f tests/terminal_keybar_e2e.py ]; then python tests/terminal_keybar_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'terminal'
-      - run: python tests/workspace_usability_e2e.py
-        if: matrix.group == 'terminal'
-      - run: python tests/workspace_sync_e2e.py
-        if: matrix.group == 'terminal'
-      - run: python tests/latency_e2e.py
-        if: matrix.group == 'terminal'
-      - run: python tests/flow_control_e2e.py
-        if: matrix.group == 'terminal'
-      - run: python tests/direct_e2e.py
-        if: matrix.group == 'lifecycle'
-      # A host's web server in another computer's browser through the desktop app (docs/PROTOCOL.md "Web over HTTPS").
-      - run: if [ -f tests/web_desktop_e2e.py ]; then xvfb-run -a -s "-screen 0 1280x1024x24" python tests/web_desktop_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'lifecycle'
-      # Throughput of the same path (a large file, many files, many small requests) with floors well under what it gives.
-      - run: if [ -f tests/web_bench.py ]; then xvfb-run -a -s "-screen 0 1280x1024x24" python tests/web_bench.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'lifecycle'
-        timeout-minutes: 10   # the bench bounds its own waits (480 s); a step that stops must not hold the job to its limit
-      - run: python tests/scrollback_e2e.py
-        if: matrix.group == 'terminal'
-      - run: python tests/mobile_scroll_e2e.py
-        if: matrix.group == 'lifecycle'
-      - run: python tests/history_geometry_e2e.py
-        if: matrix.group == 'terminal'
-      - run: python tests/restart_e2e.py
-        if: matrix.group == 'lifecycle'
-      - run: python tests/host_crash_e2e.py
-        if: matrix.group == 'lifecycle'
-      - run: python tests/host_systemd_e2e.py
-        if: matrix.group == 'lifecycle'
-      - run: python tests/tab_switch_e2e.py
-        if: matrix.group == 'terminal'
-      - run: python tests/remote_paste_e2e.py
-        if: matrix.group == 'terminal'
-      - run: python tests/artifacts_e2e.py
-        if: matrix.group == 'agents'
-      - run: python tests/artifact_runtime_e2e.py
-        if: matrix.group == 'agents'
       - run: if [ -f tests/artifact_media_e2e.py ]; then python tests/artifact_media_e2e.py; else echo 'Not in this source'; fi
         if: matrix.group == 'agents'
-      - run: if [ -f tests/artifact_terminal_e2e.py ]; then python tests/artifact_terminal_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      - run: if [ -f tests/artifact_links_e2e.py ]; then python tests/artifact_links_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      - run: python tests/rich_view_e2e.py
-        if: matrix.group == 'rich'
-      - run: python tests/rich_control_e2e.py
-        if: matrix.group == 'rich'
-      - run: python tests/rich_codex_e2e.py
-        if: matrix.group == 'rich'
-      - run: python tests/rich_parity_e2e.py
-        if: matrix.group == 'rich'
-      # The rich view's status line. Newer than some merges of the release queue, and from before the
-      # stand-in claude took its signal handlers first (tests/rich_view_e2e.py): older sources run it
-      # as a race, so it runs only where the source has that.
-      - run: if [ -f tests/richline_e2e.py ] && grep -q 'the handlers come first' tests/rich_view_e2e.py; then python tests/richline_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # The agents of a Claude Code session in the rich view: newer than some merges of the release queue.
-      - run: if [ -f tests/rich_agents_e2e.py ]; then python tests/rich_agents_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      - run: if [ -f tests/rich_workflows_e2e.py ]; then python tests/rich_workflows_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # The Claude Code mod and the agents' actions, tasks and notifications. The first two run a stand-in claude; the others drive a real
-      # throwaway Claude Code and skip at once (exit 0) on a runner without it or its credentials.
-      - run: if [ -f tests/rich_agent_actions_ui_e2e.py ]; then python tests/rich_agent_actions_ui_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      - run: if [ -f tests/rich_agents_tasks_e2e.py ]; then python tests/rich_agents_tasks_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # A message sent through the mod is the person's own and confirms its bubble (stand-in claude playing the mod).
-      - run: if [ -f tests/rich_mod_send_e2e.py ]; then python tests/rich_mod_send_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # The default model and effort changed through the mod, with Claude Code's own switch question answered from the device.
-      - run: if [ -f tests/rich_mod_settings_e2e.py ]; then python tests/rich_mod_settings_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # A Codex that jaunt's launcher did not start, driven through its terminal's keys (a stand-in Codex TUI).
-      - run: if [ -f tests/rich_codex_keys_e2e.py ]; then python tests/rich_codex_keys_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      - run: if [ -f tests/rich_mod_e2e.py ]; then python tests/rich_mod_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # Long messages to a real Claude Code (skips without claude and its credentials).
-      - run: if [ -f tests/rich_long_message_e2e.py ]; then python tests/rich_long_message_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
       - run: if [ -f tests/mod_register.test.mjs ]; then node --test tests/mod_register.test.mjs; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # An AI session opening a shell of the owner's (jaunt open): the question on the paired browser, the tab, the journal.
-      - run: if [ -f tests/agent_open_e2e.py ]; then python tests/agent_open_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # A long message folded with "Show more" (the page's own view against a fake host), and a conversation that ended resumed from the banner.
-      - run: if [ -f tests/rich_view_fold_e2e.py ]; then python tests/rich_view_fold_e2e.py; else echo 'Not in this source'; fi
         if: matrix.group == 'rich'
       # Selecting text in the conversation (the page's own view against a fake host): a selection survives the redraws, stays in the conversation.
       - run: if [ -f tests/rich_selection_e2e.py ]; then python tests/rich_selection_e2e.py; else echo 'Not in this source'; fi
         if: matrix.group == 'rich'
-      - run: if [ -f tests/rich_resume_e2e.py ]; then python tests/rich_resume_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      - run: if [ -f tests/rich_workflow_actions_ui_e2e.py ]; then python tests/rich_workflow_actions_ui_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # Recalling a message in the message box. Sources before its wait after a reload (marked by the words grepped for here) have a race: they skip it.
-      - run: if [ -f tests/rich_history_e2e.py ] && grep -q 'comes from the host after it' tests/rich_history_e2e.py; then python tests/rich_history_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      - run: if [ -f tests/rich_phone_start_e2e.py ]; then python tests/rich_phone_start_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # Daily-driving Claude Code from the rich view against a real, throwaway one (skips without claude and its credentials, as rich_mod_e2e does).
-      - run: if [ -f tests/rich_daily_e2e.py ]; then python tests/rich_daily_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # Claude Code's sign-in as a card: the card in a browser on the real screens of 2.1.299, and /login against a real Claude Code with no credentials (skips without claude).
+      # Claude Code's sign-in as a card: the card in a browser on the real screens of 2.1.299.
       - run: if [ -f tests/richlogin_ui_e2e.py ]; then python tests/richlogin_ui_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      - run: if [ -f tests/rich_login_e2e.py ]; then python tests/rich_login_e2e.py; else echo 'Not in this source'; fi
         if: matrix.group == 'rich'
       # A Claude Code that says it waits for an answer and drew nothing: the terminal card that says so, in a browser (no terminal).
       - run: if [ -f tests/rich_blank_ui_e2e.py ]; then python tests/rich_blank_ui_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # The view's own logic against a fake host (Stop before the message was recorded, Claude Code's own queue, an answered question).
-      - run: if [ -f tests/rich_view_logic_e2e.py ]; then python tests/rich_view_logic_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # A message with images the host holds while Claude Code works: waiting, its thumbnails stable, shown once once recorded.
-      - run: if [ -f tests/rich_queued_images_e2e.py ]; then python tests/rich_queued_images_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # Any file from the message box (jaunt-0734): a video, a PDF go to the host as the terminal's Attach sends them, their path into the message.
-      - run: if [ -f tests/rich_any_file_e2e.py ]; then python tests/rich_any_file_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # OpenCode in jaunt: started from the top bar, its rich view (messages, permissions, questions, Stop, menus, rename), against a stand-in
-      # opencode (no account, no network).
-      - run: if [ -f tests/rich_opencode_e2e.py ]; then python tests/rich_opencode_e2e.py; else echo 'Not in this source'; fi
         if: matrix.group == 'rich'
       - run: if [ -f tests/rich_held_ui_e2e.py ]; then python tests/rich_held_ui_e2e.py; else echo 'Not in this source'; fi
         if: matrix.group == 'rich'
       # Messages between agents as one card per pair, and the whole thread of a pair (the page's own view against a fake host).
       - run: if [ -f tests/rich_exchange_e2e.py ]; then python tests/rich_exchange_e2e.py; else echo 'Not in this source'; fi
         if: matrix.group == 'rich'
-      # A program's messages to a Claude Code it started in the background (jaunt-0780): its folder trusted from a device, the dontAsk
-      # footer, a long first message scrolled inside the box; a stand-in Claude Code 2.1.332. The Rust host's: skips on the Python legs.
-      - run: if [ -f tests/rich_background_send_e2e.py ]; then python tests/rich_background_send_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # Writing to a real Claude Code while it works, Stop, Send now, a Claude Code killed mid-call, its thinking live (jaunt-0686): the Rust
-      # host's, against the installed claude; skips without claude and its credentials (every runner), and on the Python legs.
-      - run: if [ -f tests/rich_stop_real_e2e.py ]; then python tests/rich_stop_real_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # The end of an AI session's turn (jaunt-0699): a question in six languages, "done" on request, nothing while work is left behind; the
-      # Rust host's, against the installed claude and codex; skips without them and their credentials (every runner), and on the Python legs.
-      - run: if [ -f tests/turn_end_real_e2e.py ]; then python tests/turn_end_real_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      # The bridge's context at a prompt (jaunt-0819): none for a program's message, the roster kept for the person's next one; a stand-in
-      # Claude Code that runs its settings' hooks. The Rust host's: skips on the Python legs.
-      - run: if [ -f tests/bridge_prompt_context_e2e.py ]; then python tests/bridge_prompt_context_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'rich'
-      - run: python tests/webgl_render_e2e.py
-        if: matrix.group == 'agents'
-      - run: python tests/android_download_e2e.py
-        if: matrix.group == 'agents'
-      - run: if [ -f tests/android_notifications_ui_e2e.py ]; then python tests/android_notifications_ui_e2e.py; fi
-        if: matrix.group == 'agents'
-      # Files shared to the Android app from another app (jaunt-0737): the page's side against a real host, the app's bridge emulated.
-      - run: if [ -f tests/android_share_ui_e2e.py ]; then python tests/android_share_ui_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      - run: python tests/agents_e2e.py
-        if: matrix.group == 'agents'
-      - run: python tests/agents_ui_e2e.py
-        if: matrix.group == 'agents'
-      - run: python tests/agentshome_e2e.py
-        if: matrix.group == 'agents'
-      # A suite newer than some merges still in the release queue (which runs main CI on them with
-      # this workflow) runs only where the source has it.
-      - run: if [ -f tests/agentshome_ui_e2e.py ]; then python tests/agentshome_ui_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      # A program enrolled with its own manifest, through the web client (Settings → Programs, revoke).
-      - run: if [ -f tests/service_manifest_ui_e2e.py ]; then python tests/service_manifest_ui_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      # A service's questions on the desktop app of the host's own computer (Electron, its local connection).
-      - run: if [ -f tests/agentsworld_desktop_e2e.py ]; then xvfb-run -a -s "-screen 0 1280x1024x24" python tests/agentsworld_desktop_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      - run: python tests/bridge_ui_e2e.py
-        if: matrix.group == 'agents'
-      - run: python tests/i18n_e2e.py
-        if: matrix.group == 'agents'
-      # The machine's health at the top of a host's settings: bars and numbers, warning colours, refresh while shown, a host without the capability.
-      - run: if [ -f tests/host_health_e2e.py ]; then python tests/host_health_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      # The interface's scale at every step, desktop and phone; the desktop app's window zoom (its own Xvfb).
-      - run: if [ -f tests/ui_scale_e2e.py ]; then python tests/ui_scale_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      - run: if [ -f tests/desktop_scale_e2e.py ]; then python tests/desktop_scale_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
       # The Electron bridge release: its profile handoff, its supervised move to a stand-in of the Tauri app, the way back (its own Xvfb and bus).
       - run: if [ -f tests/desktop_bridge_e2e.py ]; then python tests/desktop_bridge_e2e.py; else echo 'Not in this source'; fi
         if: matrix.group == 'agents'
-      - run: xvfb-run -a -s "-screen 0 1280x1024x24" python tests/pwa_e2e.py
-        if: matrix.group == 'agents'
-      - run: python tests/handoff_e2e.py
-        if: matrix.group == 'agents'
-      # The browser AI sessions drive (docs/BROWSER.md): Playwright's Chromium as the host's, local fixture pages, no live site.
-      - run: if [ -f tests/test_browser.py ]; then python -m pytest -q tests/test_browser.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      - run: if [ -f tests/browser_control_e2e.py ]; then python tests/browser_control_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      - run: if [ -f tests/debug_ui_e2e.py ]; then python tests/debug_ui_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      - run: if [ -f tests/observatory_e2e.py ]; then python tests/observatory_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'agents'
-      - run: python tests/browser_e2e.py
-        if: matrix.group == 'lifecycle'
-        env:
-          jaunt_E2E_RELAY: workerd
       - run: python scripts/build_release.py
         if: matrix.group == 'lifecycle'
       - run: python tests/installer_e2e.py
         if: matrix.group == 'lifecycle'
       - run: python tests/client_update_e2e.py
         if: matrix.group == 'lifecycle'
-      # A Rust host on Experimental sent back to Canary as Settings asks (jaunt-0770): here its published leg (exp.58 to beta.388, downloaded
-      # from this repository's releases); the job rust-e2e runs it with this source's Rust host too.
-      - run: if [ -f tests/return_to_canary_e2e.py ]; then python tests/return_to_canary_e2e.py; else echo 'Not in this source'; fi
+      # The desktop app's update card against daffin's, pixel for pixel (two drawings in a browser, no host).
+      - run: if [ -f tests/update_card_visual_e2e.py ]; then python tests/update_card_visual_e2e.py; else echo 'Not in this source'; fi
         if: matrix.group == 'lifecycle'
-        continue-on-error: true  # reporting (parity/rust_e2e.toml): it reads two releases over the network; it fails no run until classified required
       # The legacy host fixture is a release of this repository (mirrored from the source's own).
       - name: Download the public legacy host fixture
         if: matrix.group == 'lifecycle'
