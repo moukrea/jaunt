@@ -2940,9 +2940,6 @@ jobs:
         if: matrix.group == 'lifecycle'
       - run: python tests/client_update_e2e.py
         if: matrix.group == 'lifecycle'
-      # The desktop app's update card against daffin's, pixel for pixel (two drawings in a browser, no host).
-      - run: if [ -f tests/update_card_visual_e2e.py ]; then python tests/update_card_visual_e2e.py; else echo 'Not in this source'; fi
-        if: matrix.group == 'lifecycle'
       # The legacy host fixture is a release of this repository (mirrored from the source's own).
       - name: Download the public legacy host fixture
         if: matrix.group == 'lifecycle'

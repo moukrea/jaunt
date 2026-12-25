@@ -49,8 +49,8 @@ jobs:
       bundle-id: dev.jaunt.iosbench
       ios-build: bench
       machine: bench
-      pair-field: Pairing string or link
-      pair-button: Pair machine
+      pair-field: Pairing code
+      pair-button: Pair
       connected-text: Encrypted
       progress-texts: Local connection,Connecting,Verifying host
       devices: iphone,ipv6,ipad,oldest-ios
