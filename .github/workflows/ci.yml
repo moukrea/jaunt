@@ -98,7 +98,6 @@ jobs:
       app_package: ${{ steps.reuse.outputs.app_package || steps.plan.outputs.app_package }}
       rust_host: ${{ steps.reuse.outputs.rust_host || steps.plan.outputs.rust_host }}
       conformance: ${{ steps.reuse.outputs.conformance || steps.plan.outputs.conformance }}
-      parity: ${{ steps.reuse.outputs.parity || steps.plan.outputs.parity }}
       flake_tests: ${{ steps.plan.outputs.flake_tests }}
       flake_shards: ${{ steps.plan.outputs.flake_shards }}
       flake_suites: ${{ steps.plan.outputs.flake_suites }}
@@ -129,7 +128,7 @@ jobs:
             {
               echo 'host_matrix=[]'
               echo 'groups=[]'
-              echo shells=false direct_tls=false fedora=false windows=false desktop_agent=true network_bench=false android=false client_link=true app=true app_package=false rust_host=true conformance=true parity=false rust_e2e=true | tr ' ' '\n'
+              echo shells=false direct_tls=false fedora=false windows=false desktop_agent=true network_bench=false android=false client_link=true app=true app_package=false rust_host=true conformance=true rust_e2e=true | tr ' ' '\n'
               echo 'flake_tests='
               echo 'flake_suites=[]'
               echo 'flake_e2e={}'
@@ -143,7 +142,7 @@ jobs:
             {
               echo 'host_matrix=[{"os":"ubuntu-latest","python":"3.11"},{"os":"ubuntu-latest","python":"3.13"}]'
               echo 'groups=["terminal","rich","agents","lifecycle"]'
-              echo shells=true direct_tls=true fedora=true windows=true desktop_agent=true network_bench=true android=true client_link=true app=true app_package=true rust_host=true conformance=true parity=true rust_e2e=true | tr ' ' '\n'
+              echo shells=true direct_tls=true fedora=true windows=true desktop_agent=true network_bench=true android=true client_link=true app=true app_package=true rust_host=true conformance=true rust_e2e=true | tr ' ' '\n'
               echo 'flake_tests='
               echo 'flake_suites=[]'
               echo 'flake_e2e={}'
@@ -414,7 +413,6 @@ jobs:
           check rust-build "$RUST_BUILD_RESULT" "$RUST_BUILD_PLANNED"
           check rust-e2e "$RUST_E2E_RESULT" "$RUST_E2E_PLANNED"
           check rust-desktop-e2e "$RUST_DESKTOP_E2E_RESULT" "$RUST_DESKTOP_E2E_PLANNED"
-          # (the parity job below is the Rust track's bookkeeping: reported, never waited for)
   # A green "CI main <sha>" starts the release queue itself: GitHub starts no workflow_run for a CI
   # run that the queue dispatched with GITHUB_TOKEN, while a workflow_dispatch it may trigger. (A run
   # a person dispatched also triggers the workflow_run path; the queue's lock makes the second a no-op.)
@@ -880,7 +878,7 @@ jobs:
       - if: steps.present.outputs.present == 'true'
         run: npm ci && npm run prepare-web
       - if: steps.present.outputs.present == 'true'
-        run: pip install -e . -r requirements-dev.txt
+        run: if ls tests/hostkit 2>/dev/null | grep readings >/dev/null; then pip install -r requirements-dev.txt; else pip install -e . -r requirements-dev.txt; fi  # (they start the Rust host alone)
       # The app's Gradle dependencies from this run's `downloads` job, as an artifact, rather than from Maven Central while the job
       # runs (429 Too Many Requests: CI 44832856126, 45485770937). Never a cache restore in a job that runs the commit under test. The
       # script checks every file against this commit's android/gradle/verification-metadata.xml and points Gradle at the components it
@@ -958,10 +956,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
   installer-fedora:
-    needs: [guard, plan, downloads]
-    if: needs.plan.outputs.fedora == 'true'
+    needs: [guard, plan, downloads, rust-build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.fedora == 'true' && needs.rust-build.result != 'failure' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30   # (it builds the host itself when this run does not plan `rust-build`)
+    env:
+      RUSTUP_TOOLCHAIN: '1.91.1'
     permissions:
       contents: read
     strategy:
@@ -974,6 +974,46 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_READ_KEY }}
           ref: ${{ inputs.sha }}
           persist-credentials: false
+      - name: The shared crates (nebul-src), then its key forgotten
+        shell: bash
+        env:
+          NEBUL_KEY: ${{ secrets.NEBUL_SRC_READ_KEY }}
+        run: |
+          set -euo pipefail
+          locks=()
+          for lock in Cargo.lock app/Cargo.lock; do
+            if [ -f "$lock" ] && grep -q '^source = "git+https://github.com/moukrea/nebul-src' "$lock"; then locks+=("$lock"); fi
+          done
+          [ ${#locks[@]} -gt 0 ] || { echo 'This source holds its crates: nothing to fetch'; exit 0; }
+          [ -n "$NEBUL_KEY" ] || { echo '::error::NEBUL_SRC_READ_KEY is missing (a read-only deploy key of moukrea/nebul-src)'; exit 1; }
+          env -u RUSTUP_TOOLCHAIN cargo --version > /dev/null || { echo '::error::No default Rust toolchain on this runner: the fetch runs cargo before the job installs its own'; exit 1; }
+          tmp=$RUNNER_TEMP; if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$tmp"); fi
+          key="$tmp/nebul_src"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$NEBUL_KEY" > "$key")
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$tmp/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$tmp/known_hosts"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
+          export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+          if [ -n "${NEBUL_CANDIDATE:-}" ]; then
+            { [ -f scripts/nebul_version.py ] && [ -f scripts/nebul_pin.py ] && [ -f scripts/rust_licenses.py ]; } || { echo '::error::a pass on a candidate runs on a base that takes numbered versions (scripts/nebul_version.py)'; exit 1; }
+            py=python3; native() { printf '%s\n' "$1"; }
+            if command -v cygpath > /dev/null; then py=python; native() { cygpath -w "$1"; }; fi
+            mirror="$tmp/nebul-src.git"
+            git init -q --bare "$mirror"
+            git -C "$mirror" fetch -q --no-tags https://github.com/moukrea/nebul-src '+refs/heads/main:refs/heads/main' 'refs/tags/v*:refs/tags/v*' "$NEBUL_CANDIDATE"
+            git -C "$mirror" merge-base --is-ancestor "$NEBUL_CANDIDATE" refs/heads/main || { echo "::error::nebul-src $NEBUL_CANDIDATE is not on its main: a candidate is a reviewed commit of main"; exit 1; }
+            git -C "$mirror" show "$NEBUL_CANDIDATE:scripts/nebul_version.py" > "$tmp/nebul_version.py" || { echo "::error::nebul-src $NEBUL_CANDIDATE has no scripts/nebul_version.py"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" "$(native "$tmp/nebul_version.py")" --root . candidate "$NEBUL_CANDIDATE" --from "$(native "$mirror")" --no-checks 2> "$tmp/nebul-candidate.err" || { tail -n 1 "$tmp/nebul-candidate.err"; echo "::error::nebul_version.py candidate $NEBUL_CANDIDATE failed"; exit 1; }
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py fixtures --write
+            for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
+            rm -f "$key"
+            if [ "${RUNNER_OS:-}-${RUNNER_ARCH:-}" = Linux-X64 ]; then for product in host agent app; do env -u RUSTUP_TOOLCHAIN "$py" scripts/rust_licenses.py generate "$product"; done; fi
+            env -u RUSTUP_TOOLCHAIN "$py" scripts/nebul_pin.py check
+            echo "NEBUL_RETRY=$py $(native "$tmp/nebul_version.py") again --" >> "$GITHUB_ENV"
+            echo "jaunt $(git rev-parse --short=12 HEAD) on the nebul-src candidate $NEBUL_CANDIDATE: $(git diff --shortstat)"
+          fi
       # install.sh's uv and the Python build uv installs on these images (pinned, checked by SHA-256 here, by the installer for uv and by uv
       # for the build) come from the copy of the site the tests serve, not from GitHub while a test runs (HTTP 504, 2026-11-05):
       # tests/release_site.py, JAUNT_CI_DOWNLOADS.
@@ -988,6 +1028,21 @@ jobs:
           path: ${{ runner.temp }}/jaunt-downloads
       - name: The pinned uv and Python build the installer under test takes from the local site (checked by SHA-256)
         run: if [ -f scripts/ci_downloads.py ]; then python3 scripts/ci_downloads.py fetch "$RUNNER_TEMP/jaunt-downloads" uv-linux-x86_64 python-build-standalone; else echo 'Not in this source'; fi
+      # The release the copy of the site serves carries the Rust host (tests/release_site.py): the build `rust-build` makes, taken from it when
+      # this run has it. A source from before that installs the Python host, and needs none.
+      - if: needs.rust-build.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true   # plumbing: the host is built here when the artifact did not come
+        with:
+          name: rust-host
+          path: target/debug
+      - run: |
+          if [ -s target/debug/jaunt ] && [ -s target/debug/jaunt-launch ] && [ -s target/debug/libjaunt_emulator.so ]; then
+            chmod +x target/debug/jaunt target/debug/jaunt-launch
+          elif grep -s RUST_SYSTEM install.sh > /dev/null; then   # (an installer that installs the Rust host alone)
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+            cargo build --locked --message-format short -p jaunt-host -p jaunt-launch -p jaunt-emulator
+          else echo 'This source installs the Python host here'; fi
       - name: Install the candidate release with the candidate installer on Fedora, from a copy of the site
         env:
           FEDORA_VERSION: ${{ matrix.fedora }}
@@ -1248,7 +1303,9 @@ jobs:
       - name: windows_install_e2e, the TLS roots
         timeout-minutes: 45
         shell: bash
-        run: if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage tls; else python tests/windows_install_e2e.py; fi
+        run: |
+          if ! grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py;
+          elif grep -q '^    "tls": ' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage tls; else echo 'Not in this source'; fi
       - name: windows_install_e2e, the Python host
         timeout-minutes: 15
         shell: bash
@@ -1571,7 +1628,7 @@ jobs:
       - if: steps.suite.outputs.present == 'true'
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - if: steps.suite.outputs.present == 'true'
-        run: pip install -e . -r requirements-dev.txt
+        run: if ls tests/hostkit 2>/dev/null | grep readings >/dev/null; then pip install -r requirements-dev.txt; else pip install -e . -r requirements-dev.txt; fi  # (they start the Rust host alone)
       - if: steps.suite.outputs.present == 'true'
         run: npm ci
       - if: steps.suite.outputs.present == 'true'
@@ -1781,36 +1838,6 @@ jobs:
             target/rust-e2e/
           if-no-files-found: ignore
           retention-days: 1
-  # The Rust track's bookkeeping (parity/, docs/RUST_HOST.md "Parity"): coverage of the inventory by kind, the surfaces added, changed
-  # or removed since parity/synced with the change that brought each, and the Python modules changed since then with the Rust modules
-  # to review, in this run's summary. Reporting only: nothing waits for it, it fails nothing (continue-on-error), and the `test`
-  # gate does not list it. Runs for every `CI main` and where host/jaunt or parity/ change (scripts/ci_plan.py).
-  parity:
-    needs: [guard, plan]
-    if: inputs.kind == 'main' || needs.plan.outputs.parity == 'true'
-    continue-on-error: true   # reporting only: nothing waits for it and the test gate does not list it
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: ${{ vars.JAUNT_SOURCE_REPO }}
-          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
-          ref: ${{ inputs.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - id: script
-        run: if [ -f scripts/parity_inventory.py ]; then echo present=true >> "$GITHUB_OUTPUT"; else echo present=false >> "$GITHUB_OUTPUT"; echo 'No parity inventory in this source'; fi
-      - if: steps.script.outputs.present == 'true'
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: '3.13'
-      - if: steps.script.outputs.present == 'true'
-        run: pip install -e .
-      - if: steps.script.outputs.present == 'true'
-        run: if [ -f scripts/parity_inventory.py ]; then python scripts/parity_inventory.py --report --summary "$GITHUB_STEP_SUMMARY"; fi
   # The remote desktop's end-to-end suites with the real desktop agent (tests/desktop_e2e.py, desktop_gnome_lock_e2e.py (a private headless
   # GNOME: unlocked it plays; a stand-in for GNOME's refusal while locked: the host's plain words), desktop_control_e2e.py,
   # desktop_resolution_e2e.py, desktop_permissions_e2e.py (macOS's permissions guided from the device, the Mac played by a stand-in) and
@@ -1887,7 +1914,7 @@ jobs:
         with:
           node-version: '22'
       - if: steps.runner.outputs.present == 'true'
-        run: pip install -e . -r requirements-dev.txt
+        run: if ls tests/hostkit 2>/dev/null | grep readings >/dev/null; then pip install -r requirements-dev.txt; else pip install -e . -r requirements-dev.txt; fi  # (they start the Rust host alone)
       - if: steps.runner.outputs.present == 'true'
         run: npm ci --ignore-scripts --no-audit --no-fund
       - if: steps.runner.outputs.present == 'true'
@@ -1909,7 +1936,8 @@ jobs:
         run: |
           chmod +x target/debug/jaunt target/debug/jaunt-launch
           mkdir -p dist/rust-desktop
-          openh264=$(python host/jaunt/openh264.py "$PWD/target/openh264")
+          if [ -f scripts/openh264.py ]; then fetch=scripts/openh264.py; else fetch=host/jaunt/openh264.py; fi
+          openh264=$(python "$fetch" "$PWD/target/openh264")
           export jaunt_HOST_CMD=$PWD/target/debug/jaunt jaunt_DESKTOP_AGENT=$PWD/target/release/jaunt-desktop-agent jaunt_DESKTOP_OPENH264=$openh264
           export jaunt_CHROME=$(command -v google-chrome) JAUNT_CHROME=$(command -v google-chrome)
           {
@@ -1943,7 +1971,8 @@ jobs:
           sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 || true
           out=dist/rust-desktop/desktop_cloud_e2e.txt
           export jaunt_HOST_CMD=$PWD/target/debug/jaunt jaunt_DESKTOP_AGENT=$PWD/target/release/jaunt-desktop-agent JAUNT_NETBENCH_REQUIRED=1
-          export jaunt_DESKTOP_OPENH264=$(python host/jaunt/openh264.py "$PWD/target/openh264") jaunt_CHROME=$(command -v google-chrome)
+          if [ -f scripts/openh264.py ]; then fetch=scripts/openh264.py; else fetch=host/jaunt/openh264.py; fi
+          export jaunt_DESKTOP_OPENH264=$(python "$fetch" "$PWD/target/openh264") jaunt_CHROME=$(command -v google-chrome)
           began=$SECONDS
           if timeout -k 15 900 python tests/desktop_cloud_e2e.py > "$out" 2>&1 && ! grep -q '^SKIP' "$out"; then result=passed; else result=failed; fi
           echo "== desktop_cloud_e2e: $result in $((SECONDS - began)) s"
@@ -1965,7 +1994,8 @@ jobs:
           npm rebuild workerd > /dev/null
           out=dist/rust-desktop/desktop_reconnect.txt
           export jaunt_HOST_CMD=$PWD/target/debug/jaunt jaunt_DESKTOP_AGENT=$PWD/target/release/jaunt-desktop-agent JAUNT_NETBENCH_REQUIRED=1
-          export jaunt_DESKTOP_OPENH264=$(python host/jaunt/openh264.py "$PWD/target/openh264") jaunt_CHROME=$(command -v google-chrome)
+          if [ -f scripts/openh264.py ]; then fetch=scripts/openh264.py; else fetch=host/jaunt/openh264.py; fi
+          export jaunt_DESKTOP_OPENH264=$(python "$fetch" "$PWD/target/openh264") jaunt_CHROME=$(command -v google-chrome)
           began=$SECONDS
           if timeout -k 15 600 python tests/net_bench.py desktop-reconnect > "$out" 2>&1 && ! grep -q '^SKIP' "$out"; then result=passed; else result=failed; fi
           echo "== net_bench desktop-reconnect: $result in $((SECONDS - began)) s"
@@ -1979,7 +2009,8 @@ jobs:
           [ -f tests/desktop_silence_e2e.py ] || { echo 'Not in this source'; exit 0; }
           out=dist/rust-desktop/desktop_silence_e2e.txt
           export jaunt_HOST_CMD=$PWD/target/debug/jaunt jaunt_DESKTOP_AGENT=$PWD/target/release/jaunt-desktop-agent
-          export jaunt_DESKTOP_OPENH264=$(python host/jaunt/openh264.py "$PWD/target/openh264") jaunt_CHROME=$(command -v google-chrome)
+          if [ -f scripts/openh264.py ]; then fetch=scripts/openh264.py; else fetch=host/jaunt/openh264.py; fi
+          export jaunt_DESKTOP_OPENH264=$(python "$fetch" "$PWD/target/openh264") jaunt_CHROME=$(command -v google-chrome)
           began=$SECONDS
           if timeout -k 15 300 python tests/desktop_silence_e2e.py > "$out" 2>&1; then result=passed; else result=failed; fi
           echo "== desktop_silence_e2e: $result in $((SECONDS - began)) s"
@@ -2112,7 +2143,7 @@ jobs:
       - run: npm ci
       - run: npm run prepare-web
       - run: if [ -f tests/relay_acme.miniflare.mjs ]; then npm run test:relay-acme; else echo 'Not in this source'; fi
-      - run: pip install -e . -r requirements-dev.txt
+      - run: if ls tests/hostkit 2>/dev/null | grep readings >/dev/null; then pip install -r requirements-dev.txt; else pip install -e . -r requirements-dev.txt; fi  # (they start the Rust host alone)
       # Ubuntu's mirror sometimes hands a large package out at 15-30 kB/s and apt waits for it (one Playwright
       # install in eight took 5 to 16 minutes, October 2026): scripts/apt_prefetch.sh downloads the packages
       # first, dropping a download below 300 kB/s for 8 s for the next mirror; apt then finds them in its archive.
@@ -2206,7 +2237,7 @@ jobs:
           else
             cargo build --locked --message-format short -p jaunt-host -p jaunt-launch -p jaunt-emulator
           fi
-      - run: pip install -e . -r requirements-dev.txt
+      - run: if ls tests/hostkit 2>/dev/null | grep readings >/dev/null; then pip install -r requirements-dev.txt; else pip install -e . -r requirements-dev.txt; fi  # (they start the Rust host alone)
       - run: npm ci
       - run: npm run prepare-web
       # The link's format and clippy with warnings denied, by the source's own client/link/lint.sh (with the rust-host job's Rust
@@ -2329,7 +2360,7 @@ jobs:
       - if: steps.crate.outputs.present == 'true'
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
       - if: steps.crate.outputs.present == 'true'
-        run: pip install -e . -r requirements-dev.txt
+        run: if ls tests/hostkit 2>/dev/null | grep readings >/dev/null; then pip install -r requirements-dev.txt; else pip install -e . -r requirements-dev.txt; fi  # (they start the Rust host alone)
       - if: steps.crate.outputs.present == 'true'
         run: npm ci
       # npm ci leaves Electron's binary out; the rescue import (app_migration_e2e) starts the repository's own Electron app.
@@ -2805,7 +2836,7 @@ jobs:
           else
             cargo build --locked --message-format short -p jaunt-host -p jaunt-launch -p jaunt-emulator
           fi
-      - run: pip install -e . -r requirements-dev.txt
+      - run: if ls tests/hostkit 2>/dev/null | grep readings >/dev/null; then pip install -r requirements-dev.txt; else pip install -e . -r requirements-dev.txt; fi  # (they start the Rust host alone)
       - run: npm ci
       - run: npm run prepare-web
       # Ubuntu's mirror sometimes hands a large package out at 15-30 kB/s and apt waits for it (one Playwright
@@ -2868,7 +2899,7 @@ jobs:
   browser-and-relay:
     # What starts no host, in the browser groups' four legs at once: terminal (the node tests, the relay's
     # own tests), rich (the page's own view against a fake host), agents (an artifact's media, the Electron
-    # bridge), lifecycle (the release's build, the installer, the client's update, the move of an old host).
+    # bridge), lifecycle (of a source whose releases hold a Python host: the release's build, the installer, the client's update).
     # The suites that start a host run in `rust-e2e`, on the Rust host (scripts/ci_rust_e2e.py). A suite
     # added here goes to the group it belongs with (scripts/ci_plan.py SUITES).
     needs: [guard, plan]
@@ -2934,11 +2965,13 @@ jobs:
       # The Electron bridge release: its profile handoff, its supervised move to a stand-in of the Tauri app, the way back (its own Xvfb and bus).
       - run: if [ -f tests/desktop_bridge_e2e.py ]; then python tests/desktop_bridge_e2e.py; else echo 'Not in this source'; fi
         if: matrix.group == 'agents'
-      - run: python scripts/build_release.py
-        if: matrix.group == 'lifecycle'
-      - run: python tests/installer_e2e.py
-        if: matrix.group == 'lifecycle'
-      - run: python tests/client_update_e2e.py
+      # A source from before scripts/last_python.py: the release's build, then the installer and the update from the page over a Python host. Since then
+      # what checks them starts the Rust host (rust-e2e).
+      - run: |
+          if [ -f scripts/last_python.py ]; then echo 'Not in this source'; exit 0; fi
+          python scripts/build_release.py
+          python tests/installer_e2e.py
+          python tests/client_update_e2e.py
         if: matrix.group == 'lifecycle'
       # The legacy host fixture is a release of this repository (mirrored from the source's own).
       - name: Download the public legacy host fixture
@@ -2946,12 +2979,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           JAUNT_RELEASE_REPOSITORY: ${{ github.repository }}
-        run: python scripts/release_pipeline.py download --tag v0.1.0-beta.10 --pattern '*.whl' --pattern 'host-manifest.json' --pattern 'SHA256SUMS' --directory "$RUNNER_TEMP/legacy-host"
+        run: |
+          if [ -f scripts/last_python.py ]; then echo 'Not in this source'; exit 0; fi
+          python scripts/release_pipeline.py download --tag v0.1.0-beta.10 --pattern '*.whl' --pattern 'host-manifest.json' --pattern 'SHA256SUMS' --directory "$RUNNER_TEMP/legacy-host"
       - name: Verify legacy restart protection and explicit migration
         if: matrix.group == 'lifecycle'
         env:
           jaunt_LEGACY_RELEASE_DIR: ${{ runner.temp }}/legacy-host
-        run: python tests/installer_e2e.py
+        run: |
+          if [ -f scripts/last_python.py ]; then echo 'Not in this source'; exit 0; fi
+          python tests/installer_e2e.py
       # What a failed browser suite leaves for reading (the harness's test-results folder: screenshots, and the diagnostic files a suite writes
       # before it re-raises, such as rich-plans-diagnostic.json).
       - if: failure()
