@@ -2,23 +2,28 @@ name: Replace the TURN machine
 # Owner tool: delete jaunt's TURN machine (stage 4, coturn on Oracle Cloud, which has no login) so that the
 # relay's recovery makes a new one from the configuration the relay was deployed with (ops/turn, relay/turn_boot.mjs),
 # then wait until the new machine reports to the relay. The TURN secret stays the relay's; links through the server
-# drop and come back on the next attempt. Run it after a relay deployment that changed ops/turn. The relay keeps
-# every guard of its recovery (one machine, Always Free shapes, at most one deletion an hour). Job logs are public:
+# drop and come back on the next attempt. Run it after a relay deployment that changed ops/turn, for each server in
+# turn when there are two (the relay refuses to replace the only one that works). The relay keeps every guard of its
+# recovery (one machine of each name, Always Free shapes, at most one deletion an hour of each). Job logs are public:
 # the script prints states only, never a key, an address or an identifier. The inputs are read from the event file.
 on:
   workflow_dispatch:
     inputs:
       action:
-        description: 'replace, or status (the machine and the recovery journal)'
+        description: 'replace, status (each machine and its recovery journal), or remove (what is left of a server out of service)'
         type: choice
-        options: [replace, status]
+        options: [replace, status, remove]
         default: replace
+      server:
+        description: 'which server (turn2.jaunt.one: the second); empty: the first, and status shows all'
+        required: false
+        default: ''
       confirm:
-        description: 'replace: type replace to delete the TURN machine and make a new one'
+        description: 'replace: type replace to delete the TURN machine and make a new one; remove: type remove'
         required: false
         default: ''
       wait_minutes:
-        description: 'replace: minutes to wait for the new machine to report (1-90)'
+        description: 'replace, remove: minutes to wait for the new machine to report, or for the old one to be gone (1-90)'
         required: false
         default: '40'
 permissions: {}

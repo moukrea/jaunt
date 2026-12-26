@@ -2148,6 +2148,16 @@ jobs:
       - run: if [ -f tests/direct_tls_e2e.py ]; then python tests/direct_tls_e2e.py; else echo 'Not in this source'; fi
         env:
           jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+      # The e2e suites this change adds or edits, repeated under load (scripts/flake_gate.py): the same
+      # environment as their normal run above. The step runs only when the plan names this job (an empty
+      # output, from a source whose plan script predates the gate, or `{}`, names none: fromJSON of an empty
+      # string is an error that fails the job).
+      - name: Flake gate for the suites this change adds or edits
+        if: contains(needs.plan.outputs.flake_e2e, '"direct_tls":')
+        env:
+          SUITES: ${{ join(fromJSON(needs.plan.outputs.flake_e2e)['direct_tls'], ' ') }}
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+        run: if [ -f scripts/flake_gate.py ] && [ -n "$SUITES" ]; then python scripts/flake_gate.py run $SUITES; fi
   client-link:
     # The native client link (client/link, docs/NATIVE_LINK.md; the Android app's link to a host): its Rust tests, then its
     # probe against the real host and a real relay (pairing, the direct link, a web stream, the relay as the fallback, the
@@ -2244,19 +2254,6 @@ jobs:
         if: contains(needs.plan.outputs.flake_e2e, '"client_link":')
         env:
           SUITES: ${{ join(fromJSON(needs.plan.outputs.flake_e2e)['client_link'], ' ') }}
-          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
-        run: if [ -f scripts/flake_gate.py ] && [ -n "$SUITES" ]; then python scripts/flake_gate.py run $SUITES; fi
-  # The network bench (tests/net_bench.py): simulated networks in network namespaces (NATs, a network
-  # that lets out only TCP 443, a router running miniupnpd), a real host, the test relay and Chromium;
-  # which stage the direct link takes on each. Runs only where the source has it.
-      # The e2e suites this change adds or edits, repeated under load (scripts/flake_gate.py): the same
-      # environment as their normal run above. The step runs only when the plan names this job (an empty
-      # output, from a source whose plan script predates the gate, or `{}`, names none: fromJSON of an empty
-      # string is an error that fails the job).
-      - name: Flake gate for the suites this change adds or edits
-        if: contains(needs.plan.outputs.flake_e2e, '"direct_tls":')
-        env:
-          SUITES: ${{ join(fromJSON(needs.plan.outputs.flake_e2e)['direct_tls'], ' ') }}
           jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
         run: if [ -f scripts/flake_gate.py ] && [ -n "$SUITES" ]; then python scripts/flake_gate.py run $SUITES; fi
   app:
@@ -2750,6 +2747,9 @@ jobs:
         env:
           JAUNT_PACKAGE_INSTALL_TEST: '1'
         run: if [ -f scripts/check_app_package.mjs ]; then node scripts/check_app_package.mjs --install-windows dist/desktop/jaunt-app-*-x64.exe; fi
+  # The network bench (tests/net_bench.py): simulated networks in network namespaces (NATs, a network
+  # that lets out only TCP 443, a router running miniupnpd), a real host, the test relay and Chromium;
+  # which stage the direct link takes on each. Runs only where the source has it.
   network-bench:
     needs: [guard, plan, rust-build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.network_bench == 'true' && needs.rust-build.result != 'failure' }}
@@ -2866,6 +2866,11 @@ jobs:
           JAUNT_NETBENCH_REQUIRED: '1'
           jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
       - run: if [ -f tests/link_matrix.py ]; then python tests/link_matrix.py; else echo 'Not in this source'; fi
+        env:
+          JAUNT_NETBENCH_REQUIRED: '1'
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+      # Two TURN servers of jaunt's: the one that carries a link lost in the middle of it, then an end of the link on each.
+      - run: if [ -f tests/two_turn_e2e.py ]; then python tests/two_turn_e2e.py; else echo 'Not in this source'; fi
         env:
           JAUNT_NETBENCH_REQUIRED: '1'
           jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt

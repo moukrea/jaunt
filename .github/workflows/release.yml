@@ -243,12 +243,12 @@ jobs:
         run: |
           python - "$TAG" <<'PY'
           import sys,tomllib
-          from packaging.version import Version
-          # The trusted copy maps production and channel candidate tags to PEP 440.
+          # The trusted copy maps production and channel candidate tags to PEP 440; release_pipeline.py wrote the same words there. This job
+          # installs nothing: only Python's own modules are there (host-0.41.0 failed here on `packaging`, which came with the wheel's tools).
           sys.path.insert(0,'.control/scripts')
           import update_channels
           configured=tomllib.load(open('pyproject.toml','rb'))['project']['version']
-          assert Version(update_channels.python_version(sys.argv[1]))==Version(configured), 'Tag/package version mismatch'
+          assert update_channels.python_version(sys.argv[1])==configured, 'Tag/package version mismatch'
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

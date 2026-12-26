@@ -8,8 +8,10 @@ name: Invite a tester
 # spend-lift, spend-on: the HTTP status, the mode and the switch in clear, the usage and the dollars encrypted), or a feature flag (flags-set: off
 # everywhere at once, its targets cleared too unless `targets` says keep, or on for everyone only with `everyone`; flags-for: the flag's targets, a room
 # by the first 8 characters of its id, which the job finds among the whole ids of OWNER_ROOMS and the rooms already in a flag's list, never an invite's
-# rooms; both read the store back, the targets encrypted). Job logs, summaries and artifacts are public,
-# so the script prints no key and no tester name: create, list, rekey, revoke, suspend, lift, lift-room, reassign, forget, status, connlog, account, exemptions and flags-* are
+# rooms; both read the store back, the targets encrypted), or the cost switches (costs-status: what each thing that costs money used this
+# month and its largest accounts; costs-close, costs-open: one of them, for everyone or for one account; which cost and whether for one or for all in clear,
+# the rest encrypted). Job logs, summaries and artifacts are public,
+# so the script prints no key and no tester name: create, list, rekey, revoke, suspend, lift, lift-room, reassign, forget, status, connlog, account, exemptions, flags-* and costs-* are
 # encrypted with age to the repository variable OWNER_PUBLIC_KEY (an age or SSH public key) and refused without it (revoke, suspend and lift
 # print the invite id and counts in clear); exempt (the early-access exemption) prints ids only. Each of those is also kept, encrypted, as the
 # one-day artifact relay-status (gh run download). The inputs are read from the event file by the script, never interpolated into a command.
@@ -17,16 +19,16 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: 'create, list, rekey, revoke, suspend, lift, lift-room, status, connlog, account, reassign, forget, exemptions, exempt, the spend switch: spend-status, spend-observe, spend-active, spend-lift, spend-on, or a feature flag: flags-set, flags-for'
+        description: 'create, list, rekey, revoke, suspend, lift, lift-room, status, connlog, account, reassign, forget, exemptions, exempt, the spend switch: spend-status, spend-observe, spend-active, spend-lift, spend-on, a feature flag: flags-set, flags-for, or a cost switch: costs-status, costs-close, costs-open'
         type: choice
-        options: [list, create, rekey, revoke, suspend, lift, lift-room, status, connlog, account, reassign, forget, exemptions, exempt, spend-status, spend-observe, spend-active, spend-lift, spend-on, flags-set, flags-for]
+        options: [list, create, rekey, revoke, suspend, lift, lift-room, status, connlog, account, reassign, forget, exemptions, exempt, spend-status, spend-observe, spend-active, spend-lift, spend-on, flags-set, flags-for, costs-status, costs-close, costs-open]
         default: list
       name:
         description: "create: the tester's name (not printed; still run metadata, so a first name or a pseudonym)"
         required: false
         default: ''
       max_hosts:
-        description: 'create: how many machines the key may register (1-100)'
+        description: 'create: how many machines the key may register (1-100); 10, the usual number, is as many as the relay gives (INVITE_HOSTS, 100 during the early access)'
         required: false
         default: '10'
       id:
@@ -81,6 +83,15 @@ on:
         description: "flags-for: the flag's whole list, replacing it, separated by spaces: owner, invite:inv-..., room:<the FIRST 8 characters of a room id of OWNER_ROOMS, never the whole id: inputs are public>; none clears it; 16 at most. flags-set with state off: empty or none clears its targets too, keep leaves them on"
         required: false
         default: ''
+      cost:
+        description: 'costs-close, costs-open: which cost (costs-status shows each, its use this month and its largest accounts)'
+        type: choice
+        options: ['-', relay-volume, web-relay, turn, turn-desktop, visits, visits-turn, presence, friends-invite]
+        default: '-'
+      account:
+        description: "costs-close, costs-open: empty for everyone; or one account: owner, invite:inv-..., room:<the FIRST 8 characters of a room id of OWNER_ROOMS, or of one closed already, never the whole id: inputs are public>; for presence and friends-invite, profile:<profile id>"
+        required: false
+        default: ''
 permissions: {}
 # No Actions cache, neither restored nor saved (cache-mode, enforced by GitHub's cache service): a release, or a workflow
 # holding more than the source read key, never takes files another run saved (scripts/check_public_ops.py).
@@ -110,7 +121,7 @@ jobs:
           python-version: '3.13'
       - name: Install age
         run: curl -fsSL -o "$RUNNER_TEMP/age.tgz" https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-linux-amd64.tar.gz && echo "7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50  $RUNNER_TEMP/age.tgz" | sha256sum -c - && tar -xzf "$RUNNER_TEMP/age.tgz" -C "$RUNNER_TEMP" && sudo install -m 0755 "$RUNNER_TEMP/age/age" /usr/local/bin/age
-      - name: Create, list, rekey, revoke, suspend, lift, status, connlog, account, reassign, forget, exemptions, exempt, spend-* or flags-*
+      - name: Create, list, rekey, revoke, suspend, lift, status, connlog, account, reassign, forget, exemptions, exempt, spend-*, flags-* or costs-*
         env:
           JAUNT_RELAY_ADMIN_KEY: ${{ secrets.RELAY_ADMIN_KEY }}
           JAUNT_RELAY_URL: ${{ vars.JAUNT_RELAY_URL }}
