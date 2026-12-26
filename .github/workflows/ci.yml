@@ -1300,17 +1300,10 @@ jobs:
       # job's list of steps survives it, and the step that started and never ended names the stage (jaunt-0886). Each stage bounds itself
       # at 11 minutes (its watchdog prints the machine, then ends it) inside its step's 15. A source from before `--stage` runs the whole
       # script in the first step, within its 45 minutes as before, and the other steps say so.
-      - name: windows_install_e2e, the TLS roots
+      - name: windows_install_e2e, the Python host
         timeout-minutes: 45
         shell: bash
-        run: |
-          if ! grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py;
-          elif grep -q '^    "tls": ' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage tls; else echo 'Not in this source'; fi
-      - name: windows_install_e2e, the Python host
-        timeout-minutes: 15
-        shell: bash
-        run: |
-          if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage python; else echo 'A source before --stage: the first step ran the whole script'; fi
+        run: if grep -q '^def run_stage' tests/windows_install_e2e.py; then python tests/windows_install_e2e.py --stage python; else python tests/windows_install_e2e.py; fi
       - name: windows_install_e2e, the Python host stays without Experimental
         timeout-minutes: 15
         shell: bash

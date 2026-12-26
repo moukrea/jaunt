@@ -161,12 +161,16 @@ jobs:
               crate.write_text(version + '\n')
           for name, pattern in (('pyproject.toml', r'^version = "[^"]+"'), ('host/jaunt/__init__.py', r'__version__ = "[^"]+"')):
               path = pathlib.Path('hotfix') / name
+              if name != 'pyproject.toml' and crate.is_file() and not path.is_file():
+                  continue  # a source without the Python host
               text, count = re.subn(pattern, lambda m: m[0].split('"')[0] + '"' + version + '"', path.read_text(), count=1, flags=re.M)
               assert count == 1, name
               path.write_text(text)
           PYSTAMP
           cd hotfix
-          if [ -f .github/build-requirements.txt ]; then
+          if [ -f scripts/last_python.py ] && [ ! -f host/jaunt/daemon.py ]; then
+            echo 'This source makes no Python package: nothing to install'
+          elif [ -f .github/build-requirements.txt ]; then
             python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r .github/build-requirements.txt
           else
             pip install -e . -r requirements-dev.txt
