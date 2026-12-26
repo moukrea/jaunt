@@ -232,6 +232,8 @@ jobs:
               verified.add(filename)
           assert verified=={name,'host-manifest.json',*agents}
           PYVERIFY
+          # The release the site's installers send an installed Python host to is there, with the Python host in it.
+          python .control/scripts/release_pipeline.py site-last-python --web web
       - name: Require published Android assets when advertised
         env:
           GH_TOKEN: ${{ github.token }}

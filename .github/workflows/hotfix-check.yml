@@ -144,7 +144,8 @@ jobs:
             (cd "$tree" && npm ci && npm run prepare-web)
             tar --directory "$tree/web" -cf "$RUNNER_TEMP/web-$tree.tar" --exclude=.git --exclude=.github .
           done
-      # release.yml's build of the wheel (without agents: the manifest is not compared, only the wheel).
+      # release.yml's build of the wheel, or of the two installers that go under its name (without agents: the manifest is not compared, only
+      # that file).
       - name: Build the hotfix wheel with the last production's version fields
         env:
           HOST_VERSION: ${{ needs.plan.outputs.host_version }}
@@ -154,6 +155,10 @@ jobs:
           import os, pathlib, re
           version = os.environ['HOST_VERSION']
           assert re.fullmatch(r'\d+\.\d+\.\d+(?:b\d+)?', version), version
+          # The Rust host's version file, in a source that has it: the file under the wheel's name is named after it.
+          crate = pathlib.Path('hotfix/crates/jaunt-host/VERSION')
+          if crate.is_file():
+              crate.write_text(version + '\n')
           for name, pattern in (('pyproject.toml', r'^version = "[^"]+"'), ('host/jaunt/__init__.py', r'__version__ = "[^"]+"')):
               path = pathlib.Path('hotfix') / name
               text, count = re.subn(pattern, lambda m: m[0].split('"')[0] + '"' + version + '"', path.read_text(), count=1, flags=re.M)

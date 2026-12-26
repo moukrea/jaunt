@@ -2899,7 +2899,7 @@ jobs:
   browser-and-relay:
     # What starts no host, in the browser groups' four legs at once: terminal (the node tests, the relay's
     # own tests), rich (the page's own view against a fake host), agents (an artifact's media, the Electron
-    # bridge), lifecycle (of a source whose releases hold a Python host: the release's build, the installer, the client's update).
+    # bridge), lifecycle (suites of a source whose releases hold a Python host; none otherwise).
     # The suites that start a host run in `rust-e2e`, on the Rust host (scripts/ci_rust_e2e.py). A suite
     # added here goes to the group it belongs with (scripts/ci_plan.py SUITES).
     needs: [guard, plan]
@@ -2970,8 +2970,7 @@ jobs:
       - run: |
           if [ -f scripts/last_python.py ]; then echo 'Not in this source'; exit 0; fi
           python scripts/build_release.py
-          python tests/installer_e2e.py
-          python tests/client_update_e2e.py
+          for suite in installer client_update; do python "tests/${suite}_e2e.py"; done
         if: matrix.group == 'lifecycle'
       # The legacy host fixture is a release of this repository (mirrored from the source's own).
       - name: Download the public legacy host fixture
@@ -2988,7 +2987,7 @@ jobs:
           jaunt_LEGACY_RELEASE_DIR: ${{ runner.temp }}/legacy-host
         run: |
           if [ -f scripts/last_python.py ]; then echo 'Not in this source'; exit 0; fi
-          python tests/installer_e2e.py
+          for suite in installer; do python "tests/${suite}_e2e.py"; done
       # What a failed browser suite leaves for reading (the harness's test-results folder: screenshots, and the diagnostic files a suite writes
       # before it re-raises, such as rich-plans-diagnostic.json).
       - if: failure()
