@@ -6,15 +6,17 @@ name: Apple bench
 # runner (its pairing field, its button, the text it shows connected: the caller's inputs) and a test notification is handed to the
 # simulator; then, when the caller names one, the product's Mac app as a person gets it (quarantined, Gatekeeper's verdict, launched,
 # its window, a screenshot, quit). The screenshots, the logs, result.json and the list of what this bench does not prove are the run's
-# artifact; the result and that list are its summary. app/ios/bench.sh of the bench's source does each step.
+# artifact; the result and that list are its summary. app/ios/bench.sh of the bench does each step: the product's own when its source
+# has one, else the shared bench, apple-bench/ of the moukrea/nebul-src commit the product's locks pin, which the fetch of its shared
+# crates already left on the runner.
 #
-# jaunt calls it from ios-bench.yml (its source holds the bench: the inputs `bench` name the bench's own test app, test machine and
-# Mac app); another product calls it from its own public repository, pinned to a commit of this repository:
+# jaunt calls it from ios-bench.yml (the inputs `bench` name the test app, test machine and Mac app of its app/ios); another product
+# calls it from its own public repository, pinned to a commit of this repository:
 #   jobs:
 #     bench:
 #       uses: moukrea/jaunt/.github/workflows/apple-bench.yml@<commit of moukrea/jaunt>
 # with its own inputs and its own secrets, passed by name (never `secrets: inherit`): its source's read-only deploy key when that
-# source is private, and a read-only deploy key of the bench's source (jaunt's) to fetch the bench. A caller can only pass its own
+# source is private, and a read-only deploy key of nebul-src, for its shared crates and the bench. A caller can only pass its own
 # repository's secrets: jaunt's SOURCE_READ_KEY is this repository's and never reaches another product's run. The caller is started by
 # hand with `sha` and `attempt` ('1' or '2') inputs, sets its own concurrency group, grants `contents: read` and `actions: write`, and
 # GitHub bills the macOS runner to it. Every input is checked by the guard job before anything runs, and reaches a step through env only.
@@ -37,16 +39,6 @@ on:
         description: '1 when started by hand; 2 when the first attempt found no macOS runner and started this one'
         required: false
         default: '1'
-        type: string
-      bench-repository:
-        description: 'The repository whose app/ios holds the bench (jaunt''s source, owner/name, read with BENCH_SOURCE_KEY); empty when the product''s source holds it'
-        required: false
-        default: ''
-        type: string
-      bench-sha:
-        description: 'The bench''s commit in bench-repository (40 lowercase hexadecimal characters); empty with it'
-        required: false
-        default: ''
         type: string
       bundle-id:
         description: 'The iOS app''s bundle identifier (CFBundleIdentifier)'
@@ -136,11 +128,8 @@ on:
       PRODUCT_SOURCE_KEY:
         description: 'A read-only deploy key of the product''s source, when it is private'
         required: false
-      BENCH_SOURCE_KEY:
-        description: 'A read-only deploy key of bench-repository, when it is set'
-        required: false
       NEBUL_SRC_READ_KEY:
-        description: 'A read-only deploy key of moukrea/nebul-src, when the product''s locks pin its shared crates'
+        description: 'A read-only deploy key of moukrea/nebul-src, when the product''s locks pin its shared crates (and the bench with them)'
         required: false
 permissions: {}
 # It restores and saves nothing (cache-mode, enforced by GitHub's cache service; scripts/check_public_ops.py). The caller sets the
@@ -159,8 +148,6 @@ jobs:
           REPOSITORY: ${{ inputs.repository }}
           SHA: ${{ inputs.sha }}
           ATTEMPT: ${{ inputs.attempt }}
-          BENCH_REPOSITORY: ${{ inputs.bench-repository }}
-          BENCH_SHA: ${{ inputs.bench-sha }}
           BUNDLE_ID: ${{ inputs.bundle-id }}
           IOS_BUILD: ${{ inputs.ios-build }}
           IOS_APP: ${{ inputs.ios-app }}
@@ -203,10 +190,6 @@ jobs:
           [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$ ]] || refuse 'repository: owner/name'
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || refuse 'sha must be a full commit id (40 lowercase hexadecimal characters)'
           [[ "$ATTEMPT" =~ ^[12]$ ]] || refuse 'attempt: 1 or 2'
-          if [ -n "$BENCH_REPOSITORY$BENCH_SHA" ]; then
-            [[ "$BENCH_REPOSITORY" =~ ^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$ ]] || refuse 'bench-repository: owner/name, with bench-sha'
-            [[ "$BENCH_SHA" =~ ^[0-9a-f]{40}$ ]] || refuse 'bench-sha: a full commit id of bench-repository, with it'
-          fi
           [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] && [ "${#BUNDLE_ID}" -le 155 ] || refuse 'bundle-id: a reverse-DNS bundle identifier'
           if [ "$IOS_BUILD" = bench ]; then
             [ -z "$IOS_APP" ] || refuse 'ios-app: empty with ios-build bench (the bench builds its own test app)'
@@ -216,8 +199,7 @@ jobs:
             path_ok "$IOS_APP" .app || refuse 'ios-app: the .app ios-build leaves, a path in the product'"'"'s source (no glob, no . or ..)'
           fi
           case "$MACHINE" in
-            bench) [ -z "$BENCH_REPOSITORY" ] || refuse 'machine: bench is the bench'"'"'s own test machine, jaunt'"'"'s: only for the bench'"'"'s own source (no bench-repository)'
-                   [ -z "$MACHINE_BUILD" ] || refuse 'machine-build: empty with machine bench (the bench builds its own)' ;;
+            bench) [ -z "$MACHINE_BUILD" ] || refuse 'machine-build: empty with machine bench (the bench builds its own)' ;;
             none) [ -z "$MACHINE_BUILD" ] || refuse 'machine-build: empty with machine none'
                   [[ ",$DEVICES," != *,ipv6,* ]] || refuse 'devices: ipv6 pairs with a test machine, and machine is none' ;;
             *) command_ok "$MACHINE" || refuse 'machine: bench, none, or a command (a line of words: letters, digits and ._/=:,@+- only)'
@@ -235,8 +217,7 @@ jobs:
           [[ "$NOTIFICATION" =~ ^(yes|no)$ ]] || refuse 'notification: yes or no'
           case "$MAC" in
             none) [ -z "$MAC_ZIP$MAC_APP" ] || refuse 'mac-zip, mac-app: empty with mac none' ;;
-            bench) [ -z "$BENCH_REPOSITORY" ] || refuse 'mac: bench is the bench'"'"'s own Mac app, jaunt'"'"'s: only for the bench'"'"'s own source (no bench-repository)'
-                   [ -z "$MAC_ZIP$MAC_APP" ] || refuse 'mac-zip, mac-app: empty with mac bench' ;;
+            bench) [ -z "$MAC_ZIP$MAC_APP" ] || refuse 'mac-zip, mac-app: empty with mac bench' ;;
             *) command_ok "$MAC" || refuse 'mac: none, bench, or a command (a line of words: letters, digits and ._/=:,@+- only)'
                path_ok "$MAC_ZIP" .zip || refuse 'mac-zip: the zip mac leaves, a path in the product'"'"'s source (no glob, no . or ..)'
                [[ "$MAC_APP" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.app$ ]] || refuse 'mac-app: <Name>.app' ;;
@@ -267,7 +248,6 @@ jobs:
       # The product (docs/IOS_BENCH.md "For another product"), as app/ios/bench.sh and bench.py read it.
       BENCH_PRODUCT: ${{ inputs.product }}
       BENCH_PRODUCT_ROOT: ${{ github.workspace }}
-      BENCH_SOURCE: ${{ inputs.bench-repository }}
       BENCH_BUNDLE_ID: ${{ inputs.bundle-id }}
       BENCH_IOS_BUILD: ${{ inputs.ios-build }}
       BENCH_IOS_APP: ${{ inputs.ios-app }}
@@ -313,45 +293,45 @@ jobs:
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:moukrea/nebul-src.insteadOf GIT_CONFIG_VALUE_0=https://github.com/moukrea/nebul-src
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           for lock in "${locks[@]}"; do env -u RUSTUP_TOOLCHAIN cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"; done
-      # Another product's run: the bench's own files from the bench's source, only them (moved out of the product's tree next).
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: ${{ inputs.bench-repository != '' }}
-        with:
-          repository: ${{ inputs.bench-repository }}
-          ssh-key: ${{ secrets.BENCH_SOURCE_KEY }}
-          ref: ${{ inputs.bench-sha }}
-          path: .apple-bench
-          persist-credentials: false
-          sparse-checkout: |
-            app/ios/
-            docs/IOS_BENCH_LIMITS.md
-            web/assets/jaunt.png
-          sparse-checkout-cone-mode: false
       # The list of what the bench does not prove goes into the artifact first, so that every proof of this run carries it.
       - id: bench
-        name: The bench is in this source
+        name: The bench, the product's own or the one its shared crates carry
         run: |
-          bench="$GITHUB_WORKSPACE"
-          if [ -n "$BENCH_SOURCE" ]; then
-            mv .apple-bench "$RUNNER_TEMP/apple-bench"
-            bench="$RUNNER_TEMP/apple-bench"
+          set -euo pipefail
+          bench=$GITHUB_WORKSPACE
+          if [ ! -f app/ios/bench.sh ]; then
+            # The whole commit is in cargo's own checkout of it (the step above); the bench runs from a copy, out of cargo's folder.
+            pin=''
+            for lock in Cargo.lock app/Cargo.lock; do
+              if [ -z "$pin" ] && [ -f "$lock" ]; then
+                pin=$(sed -n 's|^source = "git+https://github.com/moukrea/nebul-src[^#]*#\([0-9a-f]\{40\}\)"$|\1|p' "$lock" | sed -n 1p)
+              fi
+            done
+            [ -n "$pin" ] || { echo '::error::No Apple bench: this source has no app/ios/bench.sh, and its Cargo.lock and app/Cargo.lock pin no moukrea/nebul-src, which holds the shared one (apple-bench/)'; exit 1; }
+            shared=''
+            for checkout in "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/nebul-src-*/*/; do
+              if [ "$(git -C "$checkout" rev-parse HEAD 2> /dev/null)" = "$pin" ]; then shared=$checkout; fi
+            done
+            [ -n "$shared" ] || { echo "::error::No Apple bench: nebul-src $pin, which this source pins, is not among cargo's checkouts on this runner"; exit 1; }
+            [ -f "$shared/apple-bench/app/ios/bench.sh" ] || { echo "::error::No Apple bench: this source has no app/ios/bench.sh, and nebul-src $pin, which it pins, has no apple-bench/: take a nebul-src version after 7.0.0"; exit 1; }
+            bench=$RUNNER_TEMP/apple-bench
+            cp -R "$shared/apple-bench" "$bench"
+            echo "The shared Apple bench, from nebul-src $pin"
+            # (the bench's own test app, test machine and Mac app are pieces of jaunt's app/ios: the shared bench holds none of them)
+            if [ "$BENCH_IOS_BUILD" = bench ] && [ ! -f app/ios/tauri.conf.json ]; then echo '::error::ios-build: bench is the test app of app/ios, which this source does not have: name a command'; exit 1; fi
+            if [ "$BENCH_MACHINE_CMD" = bench ] && [ ! -f app/ios/bench_machine.py ]; then echo '::error::machine: bench is app/ios/bench_machine.py, which this source does not have: name a command, or none'; exit 1; fi
+            if [ "$BENCH_MAC_CMD" = bench ] && [ ! -f scripts/desktop_assets.py ]; then echo '::error::mac: bench is jaunt'"'"'s Mac app (app/, scripts/desktop_assets.py), which this source does not have: name a command, or none'; exit 1; fi
           fi
-          if [ -f "$bench/app/ios/bench.sh" ] && [ -f "$bench/app/ios/bench.py" ] && [ -f "$bench/docs/IOS_BENCH_LIMITS.md" ]; then
-            # (another product needs a bench that reads its inputs: from step 6 on; jaunt's own older commits are their own bench)
-            if [ -n "$BENCH_SOURCE" ] && ! grep -q '^BENCH_CONTRACT=1$' "$bench/app/ios/bench.sh"; then
-              echo "::error::The bench at bench-sha reads no product's inputs (app/ios/bench.sh has no BENCH_CONTRACT=1): name a later commit"
-              exit 1
-            fi
-            mkdir -p "$RUNNER_TEMP/ios-bench"
-            cp "$bench/docs/IOS_BENCH_LIMITS.md" "$RUNNER_TEMP/ios-bench/"
-            echo "BENCH_DIR=$bench" >> "$GITHUB_ENV"
-            echo present=true >> "$GITHUB_OUTPUT"
-            # (step 5, the Mac app: a source from before it has no bench.sh mac-app)
-            if [ -f "$bench/app/ios/mac_ui.js" ] && [ "$BENCH_MAC_CMD" != none ]; then echo mac=true >> "$GITHUB_OUTPUT"; fi
-          else
-            echo "::error::This commit has no iOS bench (app/ios/bench.sh, app/ios/bench.py, docs/IOS_BENCH_LIMITS.md)"
+          if [ ! -f "$bench/app/ios/bench.py" ] || [ ! -f "$bench/docs/IOS_BENCH_LIMITS.md" ]; then
+            echo '::error::This Apple bench is not whole (app/ios/bench.sh, app/ios/bench.py, docs/IOS_BENCH_LIMITS.md)'
             exit 1
           fi
+          mkdir -p "$RUNNER_TEMP/ios-bench"
+          cp "$bench/docs/IOS_BENCH_LIMITS.md" "$RUNNER_TEMP/ios-bench/"
+          echo "BENCH_DIR=$bench" >> "$GITHUB_ENV"
+          echo present=true >> "$GITHUB_OUTPUT"
+          # (step 5, the Mac app: a source from before it has no bench.sh mac-app)
+          if [ -f "$bench/app/ios/mac_ui.js" ] && [ "$BENCH_MAC_CMD" != none ]; then echo mac=true >> "$GITHUB_OUTPUT"; fi
       # Python and Node for the test machine (step 2), as the conformance jobs of jaunt's ci.yml have them: the harness that starts the
       # relay and the host (tests/browser_e2e.py), and the relay Worker under workerd (Miniflare).
       - id: python
