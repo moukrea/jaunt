@@ -1427,19 +1427,20 @@ jobs:
       - if: steps.crates.outputs.present == 'true'
         run: bash crates/ci.sh "$PLATFORM"
       # jaunt's tests that read the pinned tree (the planner's closures of the crates, the merge gate's paths only Windows compiles, the
-      # launcher's closure) skip in the host's pytest job, which fetches nothing: here, where the pin was fetched, they run, and fail rather
+      # launcher's closure, the shared Apple bench) skip in the host's pytest job, which fetches nothing: here, where the pin was fetched, they run, and fail rather
       # than skip (NEBUL_PIN_REQUIRED). Once, on Linux; with no conftest.py (they need no host package).
       - if: steps.crates.outputs.present == 'true' && matrix.platform == 'linux-x86_64'
         env:
           NEBUL_PIN_REQUIRED: '1'
         run: |
-          if [ -f tests/test_nebul_pin.py ] && [ -f tests/test_ci_plan.py ] && [ -f tests/test_ci_merge.py ]; then
+          if [ -f tests/test_nebul_pin.py ] && [ -f tests/test_ci_plan.py ] && [ -f tests/test_ci_merge.py ] && [ -f tests/test_ios_bench.py ]; then
             ${NEBUL_RETRY:+$NEBUL_RETRY} python -m pytest -q --tb=line -p no:cacheprovider --noconftest \
               tests/test_ci_plan.py::test_the_crates_the_rust_host_is_built_from_are_read_from_its_manifest \
               tests/test_ci_plan.py::test_the_crates_the_agent_is_built_from_are_read_from_its_manifest \
               tests/test_ci_merge.py::test_every_rust_file_only_windows_compiles_lies_in_the_windows_paths \
               tests/test_ci_merge.py::test_the_list_holds_what_the_planner_and_the_tree_say_only_those_platforms_run \
-              tests/test_nebul_pin.py::test_the_launcher_resolves_to_the_standard_library_only
+              tests/test_nebul_pin.py::test_the_launcher_resolves_to_the_standard_library_only \
+              tests/test_ios_bench.py
           fi
   # The conformance suites (tests/conformance/, docs/RUST_HOST.md "Conformance"): black-box checks of the Rust host (jaunt_HOST_CMD) through
   # the real relay Worker under workerd (invitation-only, as it ships) and the Rust probe (client/link/examples/probe.rs) as the client:

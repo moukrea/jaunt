@@ -1,5 +1,5 @@
 name: iOS bench
-# The iOS bench for jaunt (ticket ops-0023; docs/IOS_BENCH.md, docs/IOS_BENCH_LIMITS.md): apple-bench.yml, the bench every product calls
+# The iOS bench for jaunt (ticket ops-0023; docs/IOS_BENCH.md): apple-bench.yml, the bench every product calls
 # (step 6), with jaunt's inputs. On one of GitHub's macOS runners the source at `sha` builds the bench's test iPhone app (app/ios, Tauri
 # 2) for the iOS simulator, unsigned and with no Apple account; the simulators the image has (the newest iPhone, an iPad, the oldest iOS
 # runtime) boot one after the other, the app is installed and launched, an XCTest UI test (app/ios/driver) taps the app's page and
@@ -8,11 +8,12 @@ name: iOS bench
 # shows it connected (step 2), again with a machine reached over IPv6 only (step 3); a test notification is handed to the simulator
 # (simctl push) and the UI test must see iOS show it (step 4). Then, on the same runner, the Tauri Mac app as a person gets it (step 5):
 # the Experimental release's zip, else the one a release would carry, built here; quarantined, Gatekeeper's verdict, launched as after
-# Open Anyway, its window and a screenshot, then quit. app/ios/bench.sh does each step, so the bench changes with the source, not here.
+# Open Anyway, its window and a screenshot, then quit. bench.sh of the shared bench (apple-bench/ of the moukrea/nebul-src commit the
+# source pins) does each step, so the bench changes with the source, not here.
 # Started by hand only: no other workflow names it, its concurrency group is its own, and nothing waits for it, so it never holds a
 # Linux, Windows or Android release (docs/DEPLOYMENT.md "macOS is not required"). GitHub may not hand out a macOS runner: the bench's
 # `watch` job starts this workflow once more (attempt 2) when none took the job within 30 minutes, and says so in its summary.
-#   gh workflow run ios-bench.yml --repo moukrea/jaunt -f sha=<source commit with app/ios/bench.sh>
+#   gh workflow run ios-bench.yml --repo moukrea/jaunt -f sha=<source commit>
 run-name: iOS bench ${{ inputs.sha }} (attempt ${{ inputs.attempt }})
 on:
   workflow_dispatch:
