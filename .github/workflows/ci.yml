@@ -946,6 +946,14 @@ jobs:
         run: |
           export jaunt_ADB="$ANDROID_SDK_ROOT/platform-tools/adb"
           if [ -f tests/android_share_upload_e2e.py ]; then python tests/android_share_upload_e2e.py; else echo 'Not in this source'; fi
+      - name: A download cut midway never stands under its final name, and goes on from what it had
+        if: steps.present.outputs.present == 'true'
+        env:
+          jaunt_HOST_CMD: ${{ github.workspace }}/target/debug/jaunt
+          jaunt_ANDROID_SERIAL: emulator-5554
+        run: |
+          export jaunt_ADB="$ANDROID_SDK_ROOT/platform-tools/adb"
+          if [ -f tests/android_download_resume_e2e.py ]; then python tests/android_download_resume_e2e.py; else echo 'Not in this source'; fi
       - if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -953,6 +961,7 @@ jobs:
           path: |
             test-results/android-pick-upload
             test-results/android-share-upload
+            test-results/android-download-resume
           if-no-files-found: ignore
           retention-days: 1
   installer-fedora:
