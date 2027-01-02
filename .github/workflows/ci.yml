@@ -40,13 +40,23 @@ on:
         description: 'A pass on a nebul-src candidate: its commit (40 lowercase hexadecimal characters), sha being jaunt''s base from its products.toml; empty otherwise'
         required: false
         default: ''
+      queue:
+        description: 'kind main only. main: one CI main at a time, the newest waits for the one that runs; fix: the repair of a red one, which stops it and starts at once; alone: beside the others'
+        type: choice
+        options: [alone, main, fix]
+        default: alone
 permissions: {}
 # Restores, never saves (cache-mode, enforced by GitHub's cache service): the commit under test may be a proposed change,
 # and what a run on main saves, every later run on main restores (scripts/check_public_ops.py).
 cache-mode: read
+# One CI main at a time for what merges into main (queue=main: tools/ops/ci_merge.sh and the release queue): GitHub keeps one run waiting for
+# the one that runs, a newer one takes its place, and it starts whatever way the first one ended (green, red, stopped). It checks the newest
+# commit, which holds the ones whose runs it replaced: one run for all of them (docs/DEPLOYMENT.md "One CI main at a time"). queue=fix (the
+# repair of a red CI main) stops the one that runs. Any other run has a group of its own, as maint/production's CI main (hotfix_publish.sh).
+# A run GitHub never starts would hold the group: cancel it, or else give the group another name here (as auto-release.yml's).
 concurrency:
-  group: ci-${{ inputs.kind }}-${{ inputs.nebul != '' && format('nebul-{0}-', inputs.nebul) || '' }}${{ inputs.pr || inputs.sha }}
-  cancel-in-progress: ${{ inputs.kind == 'pr' }}
+  group: ${{ inputs.kind == 'main' && (inputs.queue == 'main' || inputs.queue == 'fix') && 'ci-main' || format('ci-{0}-{1}{2}', inputs.kind, inputs.nebul != '' && format('nebul-{0}-', inputs.nebul) || '', inputs.pr || inputs.sha) }}
+  cancel-in-progress: ${{ inputs.kind == 'pr' || (inputs.kind == 'main' && inputs.queue == 'fix') }}
 env:
   PYTEST_ADDOPTS: --tb=line
   # Empty but in a pass on a nebul-src candidate (the fetch step of every job reads it).
