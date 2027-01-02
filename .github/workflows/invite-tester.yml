@@ -128,7 +128,7 @@ jobs:
           OWNER_PUBLIC_KEY: ${{ vars.OWNER_PUBLIC_KEY }}
           # rekey with force only: the owner's own admin secret, which the jaunt.one site does not hold.
           JAUNT_RELAY_OWNER_ADMIN_KEY: ${{ secrets.RELAY_OWNER_ADMIN_KEY }}
-          # revoke and suspend, optional: the owner's own machines (room ids or their first 8 characters), which they refuse to cut. Not set,
+          # revoke and suspend, optional: the owner's own machines (whole room ids only: a shortened one stops the run), which they refuse to cut. Not set,
           # the run says so in its log and summary (naming nothing) and goes on: the list of machines by name is then the only guard.
           # flags-for: a target's first 8 characters are found only among its whole room ids and the rooms already in a flag's list; not set, refused.
           JAUNT_OWNER_ROOMS: ${{ secrets.OWNER_ROOMS }}
